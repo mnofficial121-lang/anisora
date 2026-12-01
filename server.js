@@ -1,0 +1,559 @@
+import express from "express";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { FILTER_OPTIONS, GENRES } from "./src/config.js";
+import { computeVrf } from "./src/crypto.js";
+import { registerVaultMediaRoutes } from "./src/hls-proxy.js";
+import {
+  extractSlugFromHref,
+  parseAnimeGrid,
+  parseEpisodes,
+  parseHomePage,
+  parseQuickSearch,
+  parseRelated,
+  parseScheduleDateEntries,
+  parseSeasons,
+  parseServers,
+  parseWatchDetail,
+  parseWeeklyScheduleDays,
+} from "./src/parsers.js";
+import {
+  createRateLimiter,
+  ensureSessionCookie,
+  handleSessionInit,
+  requireApiAuth,
+  securityHeadersMiddleware,
+  vault,
+} from "./src/security.js";
+import { resolveSealedStream } from "./src/stream.js";
+import { upstream } from "./src/upstream.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const app = express();
+const PORT = Number(process.env.PORT || 3456);
+const HOST = process.env.HOST || "127.0.0.1";
+
+app.disable("x-powered-by");
+if (process.env.TRUST_PROXY === "1") {
+  app.set("trust proxy", 1);
+}
+app.use(securityHeadersMiddleware);
+
+app.use(
+  express.json({
+    limit: "16kb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    },
+  })
+);
+
+const sessionLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const apiLimiter = createRateLimiter({ windowMs: 60_000, max: 140 });
+const mediaLimiter = createRateLimiter({ windowMs: 60_000, max: 600 });
+const downloadLimiter = createRateLimiter({ windowMs: 60 * 60_000, max: 20 });
+
+// Bounded server-side cache storing raw parsed data (FIND-09)
+const cache = new Map();
+const MAX_CACHE = 200;
+function getCache(key) {
+  const hit = cache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.data;
+  cache.delete(key);
+  return null;
+}
+function setCache(key, data, ttlMs = 90_000) {
+  if (!cache.has(key) && cache.size >= MAX_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(key, { data, exp: Date.now() + ttlMs });
+}
+
+// Allowlists for strict query validation (FIND-07)
+const ALLOWED_GENRES = new Set(GENRES.map((g) => g.value));
+const ALLOWED_TYPES = new Set(FILTER_OPTIONS.types);
+const ALLOWED_STATUSES = new Set(FILTER_OPTIONS.statuses.map((s) => s.value));
+const ALLOWED_SEASONS = new Set(FILTER_OPTIONS.seasons);
+const ALLOWED_LANGS = new Set(FILTER_OPTIONS.languages.map((l) => l.value));
+const ALLOWED_RATINGS = new Set(FILTER_OPTIONS.ratings);
+const ALLOWED_SORTS = new Set(FILTER_OPTIONS.sorts.map((s) => s.value));
+
+function parseQueryValues(raw, allowSet) {
+  if (raw === undefined) return [];
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(",").filter(Boolean)
+    : null;
+  if (!arr) return null; // Reject object type confusion (?genre[a]=1)
+  const out = [];
+  for (const item of arr.slice(0, 10)) {
+    if (typeof item !== "string") return null;
+    if (allowSet && !allowSet.has(item)) return null;
+    out.push(item);
+  }
+  return out;
+}
+
+function sealCard(sid, item) {
+  return {
+    slug: item.slug,
+    latestEp: item.latestEp || null,
+    title: item.title,
+    jpTitle: item.jpTitle || "",
+    poster: vault.sealImage(sid, item.poster),
+    type: item.type || "TV",
+    score: item.score ?? null,
+    sub: item.sub ?? null,
+    dub: item.dub ?? null,
+    total: item.total ?? null,
+    date: item.date || "",
+    rating: item.rating || null,
+    year: item.year || "",
+    rank: item.rank ?? null,
+    genres: item.genres || [],
+  };
+}
+
+function sanitizeSlug(raw) {
+  const s = String(raw || "").trim();
+  return /^[a-zA-Z0-9_-]{1,120}$/.test(s) ? s : "";
+}
+
+app.get("/vendor/hls.min.js", (_req, res) => {
+  res.sendFile(
+    path.join(__dirname, "node_modules", "hls.js", "dist", "hls.min.js")
+  );
+});
+
+app.use(
+  express.static(path.join(__dirname, "public"), {
+    dotfiles: "deny",
+    index: false,
+  })
+);
+
+app.post("/api/session", sessionLimiter, handleSessionInit);
+app.use("/api/", apiLimiter, requireApiAuth);
+
+app.get("/api/meta", (_req, res) => {
+  res.json({
+    genres: GENRES,
+    filters: FILTER_OPTIONS,
+  });
+});
+
+app.get("/api/catalog/home", async (req, res) => {
+  try {
+    let raw = getCache("home");
+    if (!raw) {
+      const [homePage, trendingRes, updatedRes, completedPage] = await Promise.all([
+        upstream.fetchPage("/home"),
+        upstream.fetchAjax("/ajax/home/widget/trending?page=1"),
+        upstream.fetchAjax("/ajax/home/widget/updated-all?page=1"),
+        upstream.fetchPage("/status/finished-airing?page=1").catch(() => ({ html: "" })),
+      ]);
+
+      const { spotlight, topAnime, topTables } = parseHomePage(homePage.html);
+      const completedItems = parseAnimeGrid(completedPage.html).items;
+      raw = {
+        spotlight,
+        topAnime,
+        trending: parseAnimeGrid(trendingRes?.result || "").items,
+        updatedAll: parseAnimeGrid(updatedRes?.result || "").items,
+        newRelease: topTables.newRelease,
+        newAdded: topTables.newAdded,
+        completed: completedItems.length ? completedItems : topTables.completed,
+      };
+      setCache("home", raw, 90_000);
+    }
+
+    const sid = req.session.id;
+    res.json({
+      spotlight: raw.spotlight.map((s) => ({
+        rankLabel: s.rankLabel,
+        slug: s.slug,
+        title: s.title,
+        jpTitle: s.jpTitle,
+        banner: vault.sealImage(sid, s.banner),
+        type: s.type,
+        aired: s.aired,
+        score: s.score,
+        episodes: s.episodes,
+        synopsis: s.synopsis,
+      })),
+      topAnime: {
+        day: (raw.topAnime?.day || []).map((x) => sealCard(sid, x)),
+        week: (raw.topAnime?.week || []).map((x) => sealCard(sid, x)),
+        month: (raw.topAnime?.month || []).map((x) => sealCard(sid, x)),
+      },
+      trending: raw.trending.map((x) => sealCard(sid, x)),
+      updatedAll: raw.updatedAll.map((x) => sealCard(sid, x)),
+      newRelease: raw.newRelease.map((x) => sealCard(sid, x)),
+      newAdded: raw.newAdded.map((x) => sealCard(sid, x)),
+      completed: raw.completed.map((x) => sealCard(sid, x)),
+    });
+  } catch {
+    res.status(502).json({ error: "Unable to load catalog" });
+  }
+});
+
+app.get("/api/catalog/row/:tab", async (req, res) => {
+  try {
+    const tabMap = {
+      all: "updated-all",
+      sub: "updated-sub",
+      dub: "updated-dub",
+    };
+    const widget = tabMap[String(req.params.tab || "")];
+    if (!widget) {
+      return res.status(400).json({ error: "Invalid request" });
+    }
+    const page = Math.min(20, Math.max(1, Number.parseInt(String(req.query.page || "1"), 10) || 1));
+    const json = await upstream.fetchAjax(`/ajax/home/widget/${widget}?page=${page}`);
+    const parsed = parseAnimeGrid(json?.result || "");
+    const sid = req.session.id;
+    res.json({
+      items: parsed.items.map((x) => sealCard(sid, x)),
+    });
+  } catch {
+    res.status(502).json({ error: "Unable to load section" });
+  }
+});
+
+app.get("/api/catalog/search", async (req, res) => {
+  try {
+    if (req.query.q !== undefined && typeof req.query.q !== "string") {
+      return res.status(400).json({ error: "Invalid query" });
+    }
+    const keyword = String(req.query.q || "").trim().slice(0, 100);
+    if (!keyword) return res.json({ items: [], count: 0 });
+    const json = await upstream.fetchAjax(
+      `/ajax/anime/search?keyword=${encodeURIComponent(keyword)}`
+    );
+    const items = parseQuickSearch(json?.result?.html || "");
+    const sid = req.session.id;
+    res.json({
+      items: items.map((x) => sealCard(sid, x)),
+      count: Number(json?.result?.count || items.length),
+    });
+  } catch {
+    res.status(502).json({ error: "Search unavailable" });
+  }
+});
+
+app.get("/api/catalog/browse", async (req, res) => {
+  try {
+    const mode = typeof req.query.mode === "string" ? req.query.mode : "filter";
+    const page = Math.min(500, Math.max(1, Number.parseInt(String(req.query.page || "1"), 10) || 1));
+    let pathUrl = "/filter";
+
+    if (mode === "az") {
+      if (req.query.letter !== undefined && typeof req.query.letter !== "string") {
+        return res.status(400).json({ error: "Invalid filter" });
+      }
+      const ch = String(req.query.letter || "all").replace(/[^a-zA-Z0-9-]/g, "");
+      pathUrl =
+        ch && ch.toLowerCase() !== "all"
+          ? `/az-list/${encodeURIComponent(ch)}?page=${page}`
+          : `/az-list?page=${page}`;
+    } else if (mode === "genre") {
+      if (req.query.slug !== undefined && typeof req.query.slug !== "string") {
+        return res.status(400).json({ error: "Invalid filter" });
+      }
+      const slug = String(req.query.slug || "action").replace(/[^a-z0-9-]/gi, "");
+      pathUrl = `/genre/${encodeURIComponent(slug)}?page=${page}`;
+    } else if (mode === "type") {
+      if (req.query.slug !== undefined && typeof req.query.slug !== "string") {
+        return res.status(400).json({ error: "Invalid filter" });
+      }
+      const slug = String(req.query.slug || "tv").replace(/[^a-z0-9_-]/gi, "");
+      pathUrl = `/type/${encodeURIComponent(slug)}?page=${page}`;
+    } else if (mode === "status") {
+      if (req.query.slug !== undefined && typeof req.query.slug !== "string") {
+        return res.status(400).json({ error: "Invalid filter" });
+      }
+      const slug = String(req.query.slug || "currently-airing").replace(/[^a-z0-9-]/gi, "");
+      pathUrl = `/status/${encodeURIComponent(slug)}?page=${page}`;
+    } else if (mode === "feed") {
+      const allowedFeeds = new Set(["latest-updated", "most-viewed", "new-release"]);
+      const rawFeed = typeof req.query.slug === "string" ? req.query.slug : "latest-updated";
+      if (!allowedFeeds.has(rawFeed)) {
+        return res.status(400).json({ error: "Invalid feed" });
+      }
+      pathUrl = `/${rawFeed}?page=${page}`;
+    } else if (mode === "filter") {
+      const qs = new URLSearchParams();
+      if (req.query.keyword !== undefined) {
+        if (typeof req.query.keyword !== "string") {
+          return res.status(400).json({ error: "Invalid keyword" });
+        }
+        if (req.query.keyword.trim()) {
+          qs.set("keyword", req.query.keyword.trim().slice(0, 100));
+        }
+      }
+      if (req.query.sort !== undefined) {
+        if (typeof req.query.sort !== "string" || !ALLOWED_SORTS.has(req.query.sort)) {
+          return res.status(400).json({ error: "Invalid sort" });
+        }
+        qs.set("sort", req.query.sort);
+      }
+      const yearSet = new Set(
+        Array.from({ length: 2026 - 1970 + 1 }, (_, i) => String(2026 - i))
+      );
+      for (const [param, target, allowSet] of [
+        ["genre", "genre[]", ALLOWED_GENRES],
+        ["type", "term_type[]", ALLOWED_TYPES],
+        ["status", "status[]", ALLOWED_STATUSES],
+        ["season", "season[]", ALLOWED_SEASONS],
+        ["year", "year[]", yearSet],
+        ["language", "language[]", ALLOWED_LANGS],
+        ["rating", "rating[]", ALLOWED_RATINGS],
+      ]) {
+        const vals = parseQueryValues(req.query[param], allowSet);
+        if (vals === null) {
+          return res.status(400).json({ error: "Invalid filter value" });
+        }
+        for (const v of vals) qs.append(target, v);
+      }
+      qs.set("page", String(page));
+      pathUrl = `/filter?${qs.toString()}`;
+    } else {
+      return res.status(400).json({ error: "Invalid browse mode" });
+    }
+
+    const { html } = await upstream.fetchPage(pathUrl);
+    const parsed = parseAnimeGrid(html);
+    const sid = req.session.id;
+    res.json({
+      items: parsed.items.map((x) => sealCard(sid, x)),
+      pagination: parsed.pagination,
+    });
+  } catch {
+    res.status(502).json({ error: "Catalog unavailable" });
+  }
+});
+
+app.get("/api/catalog/surprise", async (_req, res) => {
+  try {
+    const { finalUrl } = await upstream.fetchPage("/random");
+    const slug = extractSlugFromHref(finalUrl);
+    if (!slug) throw new Error("NOT_FOUND");
+    res.json({ slug });
+  } catch {
+    res.status(502).json({ error: "Unable to pick title" });
+  }
+});
+
+app.get("/api/catalog/schedule", async (req, res) => {
+  try {
+    const tz = Math.min(840, Math.max(-840, Number.parseInt(String(req.query.tz || "0"), 10) || 0));
+    const day = typeof req.query.day === "string" ? req.query.day.replace(/[^0-9]/g, "") : "";
+    const sid = req.session.id;
+
+    const sealEntry = (e) => ({
+      slug: e.slug,
+      ep: e.ep,
+      type: e.type,
+      title: e.title,
+      jpTitle: e.jpTitle,
+      episodeLabel: e.episodeLabel,
+      synopsis: e.synopsis,
+      poster: vault.sealImage(sid, e.poster),
+      genres: e.genres,
+      airingTs: e.airingTs,
+      timeLabel: e.timeLabel,
+      aired: e.aired,
+    });
+
+    if (day) {
+      const json = await upstream.fetchAjax(
+        `/ajax/schedule/page/date?tz=${tz}&time=${encodeURIComponent(day)}`,
+        "/schedule"
+      );
+      const entries = parseScheduleDateEntries(json?.result || "");
+      return res.json({ entries: entries.map(sealEntry) });
+    }
+
+    const json = await upstream.fetchAjax(`/ajax/schedule/page?tz=${tz}`, "/schedule");
+    const parsed = parseWeeklyScheduleDays(json?.result || "");
+    return res.json({
+      days: parsed.days,
+      entries: (parsed.entries || []).map(sealEntry),
+    });
+  } catch {
+    res.status(502).json({ error: "Schedule unavailable" });
+  }
+});
+
+app.get("/api/title/:slug", async (req, res) => {
+  try {
+    const slug = sanitizeSlug(req.params.slug);
+    if (!slug) return res.status(400).json({ error: "Invalid title" });
+
+    let raw = getCache(`title:${slug}`);
+    if (!raw) {
+      const { html } = await upstream.fetchPage(`/watch/${slug}`);
+      const detail = parseWatchDetail(html);
+      if (!detail.animeId) {
+        return res.status(404).json({ error: "Title not found" });
+      }
+
+      const vrf = computeVrf(detail.animeId);
+      const refererPath = `/watch/${slug}`;
+
+      const [epRes, seasonsRes, orderRes] = await Promise.all([
+        upstream.fetchAjax(
+          `/ajax/episode/list/${encodeURIComponent(detail.animeId)}?vrf=${encodeURIComponent(vrf)}&style=`,
+          refererPath
+        ),
+        upstream
+          .fetchAjax(`/api/seasons/${encodeURIComponent(detail.animeId)}`, refererPath)
+          .catch(() => null),
+        upstream
+          .fetchAjax(`/api/watch-order/${encodeURIComponent(detail.animeId)}`, refererPath)
+          .catch(() => null),
+      ]);
+
+      raw = {
+        detail,
+        episodes: parseEpisodes(epRes?.result || ""),
+        seasons: parseSeasons(seasonsRes?.result),
+        related: parseRelated(orderRes?.result),
+      };
+      setCache(`title:${slug}`, raw, 120_000);
+    }
+
+    const sid = req.session.id;
+    const d = raw.detail;
+
+    const episodes = raw.episodes.map((ep) => ({
+      num: ep.num,
+      title: ep.title,
+      hasSub: ep.sub,
+      hasDub: ep.dub,
+      token: vault.seal(sid, "ep", {
+        serverToken: ep.serverToken,
+        slug,
+        titleLabel: `${d.title}-Ep-${ep.num}`,
+      }),
+    }));
+
+    res.json({
+      slug,
+      detail: {
+        title: d.title,
+        jpTitle: d.jpTitle,
+        altNames: d.altNames,
+        poster: vault.sealImage(sid, d.poster),
+        rating: d.rating,
+        quality: d.quality,
+        hasSub: d.hasSub,
+        hasDub: d.hasDub,
+        synopsis: d.synopsis,
+        score: d.score,
+        type: d.type,
+        premiered: d.premiered,
+        aired: d.aired,
+        status: d.status,
+        duration: d.duration,
+        episodesTotal: d.episodesTotal,
+        genres: d.genres,
+        studios: d.studios,
+        producers: d.producers,
+        recommendations: (d.recommendations || []).map((r) => sealCard(sid, r)),
+      },
+      episodes,
+      seasons: (raw.seasons || []).map((s) => ({
+        slug: s.slug,
+        name: s.name,
+        banner: vault.sealImage(sid, s.banner),
+        active: s.active,
+      })),
+      related: (raw.related || []).map((r) => ({
+        slug: r.slug,
+        searchKeyword: r.searchKeyword,
+        title: r.title,
+        relation: r.relation,
+        poster: vault.sealImage(sid, r.poster),
+        meta: r.meta,
+      })),
+    });
+  } catch {
+    res.status(502).json({ error: "Unable to load title" });
+  }
+});
+
+app.post("/api/playback/options", async (req, res) => {
+  try {
+    const epToken = typeof req.body?.epToken === "string" ? req.body.epToken : "";
+    const epData = vault.open(epToken, req.session.id, "ep");
+    if (!epData || !epData.serverToken) {
+      return res.status(403).json({ error: "Session expired" });
+    }
+
+    const json = await upstream.fetchAjax(
+      `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
+      `/watch/${epData.slug}`
+    );
+    const groups = parseServers(json?.result || "");
+    const sid = req.session.id;
+
+    const sealGroup = (list) =>
+      list.map((sv, idx) => ({
+        label: `Source ${idx + 1}`,
+        token: vault.seal(sid, "srv", {
+          linkId: sv.linkId,
+          watchSlug: epData.slug,
+          titleLabel: epData.titleLabel,
+        }),
+      }));
+
+    res.json({
+      sub: sealGroup(groups.sub || []),
+      dub: sealGroup(groups.dub || []),
+    });
+  } catch {
+    res.status(502).json({ error: "Unable to load sources" });
+  }
+});
+
+app.post("/api/playback/source", async (req, res) => {
+  try {
+    const sourceToken = typeof req.body?.sourceToken === "string" ? req.body.sourceToken : "";
+    const srvData = vault.open(sourceToken, req.session.id, "srv");
+    if (!srvData || !srvData.linkId) {
+      return res.status(403).json({ error: "Source expired" });
+    }
+
+    const sealed = await resolveSealedStream({
+      linkId: srvData.linkId,
+      watchSlug: srvData.watchSlug,
+      sid: req.session.id,
+      titleLabel: srvData.titleLabel,
+    });
+
+    res.json(sealed);
+  } catch {
+    res.status(502).json({ error: "Stream unavailable" });
+  }
+});
+
+app.use(["/m/", "/sg/", "/v/", "/img/"], mediaLimiter);
+app.use("/d/", downloadLimiter);
+registerVaultMediaRoutes(app);
+
+app.use("/api/", (_req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+app.get("*", (req, res) => {
+  ensureSessionCookie(req, res);
+  res.setHeader("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`AniSora server listening on http://${HOST}:${PORT}`);
+});
