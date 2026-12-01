@@ -1,47 +1,73 @@
 import crypto from "node:crypto";
+import zlib from "node:zlib";
+import {
+  CDN_TOKEN_SECRET,
+  IS_VERCEL,
+  MEGAPLAY_AES_IV,
+  MEGAPLAY_AES_KEY,
+  SESSION_SECRET,
+  VRF_KEY,
+} from "./config.js";
 import { b64url } from "./crypto.js";
 
 const SESSION_COOKIE_NAME = "__as_sid";
-const SERVER_COOKIE_SECRET = crypto.randomBytes(32);
+const MASTER_KEY = SESSION_SECRET
+  ? crypto.createHash("sha256").update(SESSION_SECRET).digest()
+  : crypto
+      .createHmac("sha256", VRF_KEY)
+      .update(`${MEGAPLAY_AES_KEY}:${MEGAPLAY_AES_IV}:${CDN_TOKEN_SECRET}:anisora-master`)
+      .digest();
 
-const sessions = new Map();
 const usedNonces = new Map();
-const vaultEntries = new Map();
-const sessionImageIndex = new Map(); // `${sid}\n${url}` -> opaqueId
+const sessionImageIndex = new Map(); // Per-instance memo: `${sid}\n${url}` -> opaqueId
 
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+const SESSION_RENEW_WINDOW_MS = 30 * 60 * 1000;
 const NONCE_TTL_MS = 65 * 1000;
-const MAX_SESSIONS = 5000;
-const MAX_VAULT_ENTRIES = 40000;
+const MAX_NONCES = 20000;
+const MAX_IMG_INDEX = 10000;
 const MAX_BUCKETS = 10000;
-
-function purgeSessionVault(sid) {
-  for (const [id, entry] of vaultEntries) {
-    if (entry.sid === sid) {
-      vaultEntries.delete(id);
-      if (entry.imgKey) sessionImageIndex.delete(entry.imgKey);
-    }
-  }
-}
 
 setInterval(() => {
   const now = Date.now();
   for (const [k, exp] of usedNonces) {
     if (exp <= now) usedNonces.delete(k);
   }
-  for (const [id, entry] of vaultEntries) {
-    if (entry.exp <= now) {
-      vaultEntries.delete(id);
-      if (entry.imgKey) sessionImageIndex.delete(entry.imgKey);
-    }
-  }
-  for (const [sid, s] of sessions) {
-    if (now - s.lastSeen > SESSION_TTL_MS) {
-      sessions.delete(sid);
-      purgeSessionVault(sid);
-    }
-  }
 }, 60_000).unref();
+
+function fromB64url(str) {
+  const s = String(str).replace(/-/g, "+").replace(/_/g, "/");
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  return Buffer.from(s + pad, "base64");
+}
+
+function sealEnvelope(payload) {
+  const raw = Buffer.from(JSON.stringify(payload), "utf8");
+  const compressed = zlib.deflateRawSync(raw, { level: 6 });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", MASTER_KEY, iv);
+  const enc = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return b64url(Buffer.concat([iv, tag, enc]));
+}
+
+function openEnvelope(token) {
+  if (!token || typeof token !== "string" || token.length > 4096) return null;
+  try {
+    const raw = fromB64url(token);
+    if (raw.length < 29) return null;
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const enc = raw.subarray(28);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", MASTER_KEY, iv);
+    decipher.setAuthTag(tag);
+    const compressed = Buffer.concat([decipher.update(enc), decipher.final()]);
+    const jsonBuf = zlib.inflateRawSync(compressed, { maxOutputLength: 16 * 1024 });
+    return JSON.parse(jsonBuf.toString("utf8"));
+  } catch {
+    return null;
+  }
+}
 
 function hashUa(req) {
   const ua = String(req.headers["user-agent"] || "unknown");
@@ -57,31 +83,22 @@ function parseCookies(req) {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
 
-function signCookieValue(sid) {
-  const sig = b64url(
-    crypto.createHmac("sha256", SERVER_COOKIE_SECRET).update(sid).digest()
+function isHttpsRequest(req) {
+  return (
+    process.env.HTTPS === "1" ||
+    Boolean(req.secure) ||
+    String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https" ||
+    IS_VERCEL
   );
-  return `${sid}.${sig}`;
-}
-
-function verifyCookieValue(raw) {
-  if (!raw || typeof raw !== "string") return null;
-  const dot = raw.indexOf(".");
-  if (dot <= 0) return null;
-  const sid = raw.slice(0, dot);
-  const sig = raw.slice(dot + 1);
-  const expected = b64url(
-    crypto.createHmac("sha256", SERVER_COOKIE_SECRET).update(sid).digest()
-  );
-  const a = Buffer.from(sig, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  return sid;
 }
 
 function isSameOriginHeader(req) {
@@ -89,7 +106,9 @@ function isSameOriginHeader(req) {
   if (sfs && sfs !== "same-origin") {
     return false;
   }
-  const host = req.headers.host;
+  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "")
+    .split(",")[0]
+    .trim();
   if (!host) return false;
 
   const origin = req.headers.origin;
@@ -123,7 +142,7 @@ export function securityHeadersMiddleware(req, res, next) {
     "Permissions-Policy",
     "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
   );
-  if (process.env.HTTPS === "1" || req.secure) {
+  if (isHttpsRequest(req)) {
     res.setHeader(
       "Strict-Transport-Security",
       "max-age=31536000; includeSubDomains"
@@ -183,62 +202,42 @@ export function createRateLimiter({ windowMs, max }) {
   };
 }
 
-export function ensureSessionCookie(req, res) {
+function getAuthenticatedSession(req) {
   const cookies = parseCookies(req);
-  const sid = verifyCookieValue(cookies[SESSION_COOKIE_NAME]);
-  const uaHash = hashUa(req);
-
-  if (sid && sessions.has(sid)) {
-    const existing = sessions.get(sid);
-    if (existing.uaHash === uaHash) {
-      existing.lastSeen = Date.now();
-      return existing;
-    }
-  }
-
-  if (sessions.size >= MAX_SESSIONS) {
-    const oldestKey = sessions.keys().next().value;
-    if (oldestKey) {
-      sessions.delete(oldestKey);
-      purgeSessionVault(oldestKey);
-    }
-  }
-
-  const newSid = b64url(crypto.randomBytes(18));
-  const session = {
-    id: newSid,
-    clientSecret: b64url(crypto.randomBytes(32)),
-    uaHash,
-    createdAt: Date.now(),
-    lastSeen: Date.now(),
+  const p = openEnvelope(cookies[SESSION_COOKIE_NAME]);
+  if (!p || typeof p.i !== "string" || typeof p.k !== "string") return null;
+  if (p.u !== hashUa(req)) return null;
+  if (!Number.isFinite(p.e) || p.e <= Date.now()) return null;
+  return {
+    id: p.i,
+    clientSecret: p.k,
+    uaHash: p.u,
+    exp: p.e,
   };
-  sessions.set(newSid, session);
+}
 
-  res.cookie(SESSION_COOKIE_NAME, signCookieValue(newSid), {
+export function ensureSessionCookie(req, res) {
+  const existing = getAuthenticatedSession(req);
+  if (existing && existing.exp - Date.now() > SESSION_RENEW_WINDOW_MS) {
+    return existing;
+  }
+
+  const now = Date.now();
+  const sid = b64url(crypto.randomBytes(18));
+  const clientSecret = b64url(crypto.randomBytes(32));
+  const uaHash = hashUa(req);
+  const exp = now + SESSION_TTL_MS;
+
+  const cookieVal = sealEnvelope({ i: sid, k: clientSecret, u: uaHash, e: exp });
+  res.cookie(SESSION_COOKIE_NAME, cookieVal, {
     httpOnly: true,
     sameSite: "strict",
-    secure: process.env.HTTPS === "1" || Boolean(req.secure),
+    secure: isHttpsRequest(req),
     path: "/",
     maxAge: SESSION_TTL_MS,
   });
 
-  return session;
-}
-
-function getAuthenticatedSession(req) {
-  const cookies = parseCookies(req);
-  const sid = verifyCookieValue(cookies[SESSION_COOKIE_NAME]);
-  if (!sid) return null;
-  const session = sessions.get(sid);
-  if (!session) return null;
-  if (session.uaHash !== hashUa(req)) return null;
-  if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
-    sessions.delete(sid);
-    purgeSessionVault(sid);
-    return null;
-  }
-  session.lastSeen = Date.now();
-  return session;
+  return { id: sid, clientSecret, uaHash, exp };
 }
 
 /**
@@ -302,6 +301,10 @@ export function requireApiAuth(req, res, next) {
     return res.status(403).json({ error: "Invalid signature" });
   }
 
+  if (usedNonces.size >= MAX_NONCES) {
+    const oldest = usedNonces.keys().next().value;
+    if (oldest) usedNonces.delete(oldest);
+  }
   usedNonces.set(nonceKey, now + NONCE_TTL_MS);
   req.session = session;
   next();
@@ -319,68 +322,49 @@ export function requireMediaAuth(req, res, next) {
   next();
 }
 
+/**
+ * Stateless AES-256-GCM encrypted vault so media tokens, episodes,
+ * servers, images, and segments work across cold-starts and Vercel instances.
+ */
 export const vault = {
   seal(sid, kind, data, ttlMs = 30 * 60 * 1000) {
-    if (vaultEntries.size >= MAX_VAULT_ENTRIES) {
-      const oldest = vaultEntries.keys().next().value;
-      if (oldest) {
-        const prev = vaultEntries.get(oldest);
-        if (prev?.imgKey) sessionImageIndex.delete(prev.imgKey);
-        vaultEntries.delete(oldest);
-      }
-    }
-    const id = b64url(crypto.randomBytes(18));
-    vaultEntries.set(id, {
-      sid,
-      kind,
-      data,
-      exp: Date.now() + ttlMs,
+    return sealEnvelope({
+      s: sid,
+      k: kind,
+      d: data,
+      e: Date.now() + ttlMs,
     });
-    return id;
   },
 
   sealImage(sid, rawUrl) {
     if (!rawUrl) return "";
     const imgKey = `${sid}\n${rawUrl}`;
-    const existingId = sessionImageIndex.get(imgKey);
-    if (existingId) {
-      const entry = vaultEntries.get(existingId);
-      if (entry && entry.exp > Date.now()) {
-        return `/img/${existingId}`;
-      }
-      sessionImageIndex.delete(imgKey);
+    const existing = sessionImageIndex.get(imgKey);
+    if (existing && existing.exp > Date.now()) {
+      return `/img/${existing.id}`;
     }
-    const id = b64url(crypto.randomBytes(16));
-    if (vaultEntries.size >= MAX_VAULT_ENTRIES) {
-      const oldest = vaultEntries.keys().next().value;
-      if (oldest) {
-        const prev = vaultEntries.get(oldest);
-        if (prev?.imgKey) sessionImageIndex.delete(prev.imgKey);
-        vaultEntries.delete(oldest);
-      }
-    }
-    vaultEntries.set(id, {
-      sid,
-      kind: "img",
-      data: { url: rawUrl },
-      imgKey,
-      exp: Date.now() + 2 * 60 * 60 * 1000,
+    const exp = Date.now() + 2 * 60 * 60 * 1000;
+    const id = sealEnvelope({
+      s: sid,
+      k: "img",
+      d: { url: rawUrl },
+      e: exp,
     });
-    sessionImageIndex.set(imgKey, id);
+    if (sessionImageIndex.size >= MAX_IMG_INDEX) {
+      const oldest = sessionImageIndex.keys().next().value;
+      if (oldest) sessionImageIndex.delete(oldest);
+    }
+    sessionImageIndex.set(imgKey, { id, exp });
     return `/img/${id}`;
   },
 
   open(id, sid, expectedKind) {
     if (!id || !sid) return null;
-    const entry = vaultEntries.get(String(id));
-    if (!entry) return null;
-    if (entry.exp <= Date.now()) {
-      vaultEntries.delete(id);
-      if (entry.imgKey) sessionImageIndex.delete(entry.imgKey);
-      return null;
-    }
-    if (entry.sid !== sid) return null;
-    if (expectedKind && entry.kind !== expectedKind) return null;
-    return entry.data;
+    const entry = openEnvelope(String(id));
+    if (!entry || typeof entry.s !== "string") return null;
+    if (!Number.isFinite(entry.e) || entry.e <= Date.now()) return null;
+    if (entry.s !== sid) return null;
+    if (expectedKind && entry.k !== expectedKind) return null;
+    return entry.d ?? null;
   },
 };

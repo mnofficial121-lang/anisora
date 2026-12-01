@@ -34,6 +34,10 @@ export const ALLOWED_EMBED_HOSTS = new Set(
     .filter(Boolean)
 );
 
+export const IS_VERCEL =
+  process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+export const SESSION_SECRET = process.env.SESSION_SECRET || "";
+
 export const VRF_KEY = requireEnv("VRF_KEY");
 export const MEGAPLAY_AES_KEY = requireEnv("STREAM_AES_KEY");
 export const MEGAPLAY_AES_IV = requireEnv("STREAM_AES_IV");

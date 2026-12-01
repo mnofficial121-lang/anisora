@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Hardened AniSora anime streaming website",
   "engines": {
-    "node": ">=22.0.0"
+    "node": "22.x"
   },
   "scripts": {
     "start": "node server.js",

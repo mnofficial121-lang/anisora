@@ -1,7 +1,8 @@
 import express from "express";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { FILTER_OPTIONS, GENRES } from "./src/config.js";
+import { FILTER_OPTIONS, GENRES, IS_VERCEL } from "./src/config.js";
 import { computeVrf } from "./src/crypto.js";
 import { registerVaultMediaRoutes } from "./src/hls-proxy.js";
 import {
@@ -34,7 +35,7 @@ const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || "127.0.0.1";
 
 app.disable("x-powered-by");
-if (process.env.TRUST_PROXY === "1") {
+if (process.env.TRUST_PROXY === "1" || IS_VERCEL) {
   app.set("trust proxy", 1);
 }
 app.use(securityHeadersMiddleware);
@@ -120,12 +121,6 @@ function sanitizeSlug(raw) {
   const s = String(raw || "").trim();
   return /^[a-zA-Z0-9_-]{1,120}$/.test(s) ? s : "";
 }
-
-app.get("/vendor/hls.min.js", (_req, res) => {
-  res.sendFile(
-    path.join(__dirname, "node_modules", "hls.js", "dist", "hls.min.js")
-  );
-});
 
 app.use(
   express.static(path.join(__dirname, "public"), {
@@ -548,12 +543,23 @@ app.use("/api/", (_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
 
+const INDEX_HTML_CANDIDATES = [
+  path.join(__dirname, "views", "index.html"),
+  path.join(process.cwd(), "views", "index.html"),
+];
+const INDEX_HTML_PATH =
+  INDEX_HTML_CANDIDATES.find((p) => fs.existsSync(p)) || INDEX_HTML_CANDIDATES[0];
+
 app.get("*", (req, res) => {
   ensureSessionCookie(req, res);
   res.setHeader("Cache-Control", "no-store");
-  res.sendFile(path.join(__dirname, "public", "index.html"));
+  res.sendFile(INDEX_HTML_PATH);
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`AniSora server listening on http://${HOST}:${PORT}`);
-});
+export default app;
+
+if (!IS_VERCEL) {
+  app.listen(PORT, HOST, () => {
+    console.log(`AniSora server listening on http://${HOST}:${PORT}`);
+  });
+}
