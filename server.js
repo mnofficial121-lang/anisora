@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { FILTER_OPTIONS, GENRES, IS_VERCEL, MISSING_ENV } from "./src/config.js";
-import { INDEX_HTML } from "./src/html.js";
+import { FILTER_OPTIONS, GENRES, INVALID_ENV, IS_PRODUCTION, IS_VERCEL, MISSING_ENV } from "./src/config.js";
+import { renderIndexHtml } from "./src/html.js";
 import { computeVrf } from "./src/crypto.js";
-import { registerVaultMediaRoutes } from "./src/hls-proxy.js";
+import { parseMediaPathToken, registerVaultMediaRoutes } from "./src/hls-proxy.js";
 import {
   extractSlugFromHref,
   parseAnimeGrid,
@@ -18,27 +19,37 @@ import {
   parseWatchDetail,
   parseWeeklyScheduleDays,
 } from "./src/parsers.js";
+import { recordSecurityEvent } from "./src/monitor.js";
+import { flushBandwidthToRedis, recordAbuseFailure, registerConcurrentStream } from "./src/redis.js";
 import {
-  createRateLimiter,
-  ensureSessionCookie,
+  DL_TOKEN_TTL_MS,
+  enforceAppHostMiddleware,
+  EP_TOKEN_TTL_MS,
   handleSessionInit,
+  handleSessionRenew,
+  MANIFEST_TOKEN_TTL_MS,
   requireApiAuth,
   securityHeadersMiddleware,
+  SEGMENT_TOKEN_TTL_MS,
+  SRV_TOKEN_TTL_MS,
   vault,
+  VTT_TOKEN_TTL_MS,
 } from "./src/security.js";
-import { resolveSealedStream } from "./src/stream.js";
+import { PlaybackLimitError, resolveSealedStream } from "./src/stream.js";
 import { upstream } from "./src/upstream.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || "127.0.0.1";
+const INDEX_HTML_DOC = renderIndexHtml();
 
 app.disable("x-powered-by");
 if (process.env.TRUST_PROXY === "1" || IS_VERCEL) {
   app.set("trust proxy", 1);
 }
 app.use(securityHeadersMiddleware);
+app.use(enforceAppHostMiddleware);
 
 app.use(
   express.json({
@@ -49,20 +60,16 @@ app.use(
   })
 );
 
-if (MISSING_ENV.length > 0) {
+if (MISSING_ENV.length > 0 || INVALID_ENV.length > 0) {
+  console.error(
+    `[config] Server startup incomplete. Missing=[${MISSING_ENV.join(", ")}] Invalid=[${INVALID_ENV.join(", ")}]`
+  );
   app.use((_req, res) => {
     res.status(503).json({
-      error: "Server configuration incomplete",
-      missingEnv: MISSING_ENV,
-      hint: "Add these Environment Variables in Vercel Project Settings and redeploy.",
+      error: "Service configuration incomplete",
     });
   });
 }
-
-const sessionLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
-const apiLimiter = createRateLimiter({ windowMs: 60_000, max: 140 });
-const mediaLimiter = createRateLimiter({ windowMs: 60_000, max: 600 });
-const downloadLimiter = createRateLimiter({ windowMs: 60 * 60_000, max: 20 });
 
 // Bounded server-side cache storing raw parsed data (FIND-09)
 const cache = new Map();
@@ -132,6 +139,20 @@ function sanitizeSlug(raw) {
   return /^[a-zA-Z0-9_-]{1,120}$/.test(s) ? s : "";
 }
 
+function methodNotAllowed(allow) {
+  return (_req, res) => {
+    res.setHeader("Allow", allow);
+    return res.status(405).json({ error: "Method not allowed" });
+  };
+}
+
+function isSpaRoute(reqPath) {
+  if (reqPath === "/" || reqPath === "/home" || reqPath === "/browse" || reqPath === "/schedule" || reqPath === "/watchlist") {
+    return true;
+  }
+  return /^\/watch\/[a-zA-Z0-9_-]{1,120}(\/ep-[a-zA-Z0-9._-]{1,32})?\/?$/.test(reqPath);
+}
+
 app.use(
   express.static(path.join(__dirname, "public"), {
     dotfiles: "deny",
@@ -139,8 +160,50 @@ app.use(
   })
 );
 
-app.post("/api/session", sessionLimiter, handleSessionInit);
-app.use("/api/", apiLimiter, requireApiAuth);
+const requireCatalogAuth = requireApiAuth("catalog:read", {
+  tier: "catalog",
+  max: 90,
+  windowSec: 60,
+});
+const requireSearchAuth = requireApiAuth("catalog:read", {
+  tier: "search",
+  max: 45,
+  windowSec: 60,
+});
+const requireTitleAuth = requireApiAuth("catalog:read", {
+  tier: "title",
+  max: 45,
+  windowSec: 60,
+  trackTitleCrawl: true,
+});
+const requirePlaybackOptionsAuth = requireApiAuth("playback:resolve", {
+  tier: "playback_opts",
+  max: 40,
+  windowSec: 60,
+});
+const requirePlaybackSourceAuth = requireApiAuth("playback:resolve", {
+  tier: "playback_src",
+  max: 25,
+  windowSec: 60,
+});
+const requirePlaybackRenewAuth = requireApiAuth("playback:resolve", {
+  tier: "playback_renew",
+  max: 60,
+  windowSec: 60,
+});
+
+app.post("/api/session", handleSessionInit);
+app.all("/api/session", methodNotAllowed("POST"));
+app.post("/api/session/renew", handleSessionRenew);
+app.all("/api/session/renew", methodNotAllowed("POST"));
+
+app.use("/api/meta", requireCatalogAuth);
+app.use(["/api/catalog/home", "/api/catalog/row", "/api/catalog/surprise", "/api/catalog/schedule"], requireCatalogAuth);
+app.use(["/api/catalog/search", "/api/catalog/browse"], requireSearchAuth);
+app.use("/api/title/:slug", requireTitleAuth);
+app.use("/api/playback/options", requirePlaybackOptionsAuth);
+app.use("/api/playback/source", requirePlaybackSourceAuth);
+app.use("/api/playback/renew", requirePlaybackRenewAuth);
 
 app.get("/api/meta", (_req, res) => {
   res.json({
@@ -433,17 +496,31 @@ app.get("/api/title/:slug", async (req, res) => {
     const sid = req.session.id;
     const d = raw.detail;
 
-    const episodes = raw.episodes.map((ep) => ({
-      num: ep.num,
-      title: ep.title,
-      hasSub: ep.sub,
-      hasDub: ep.dub,
-      token: vault.seal(sid, "ep", {
-        serverToken: ep.serverToken,
-        slug,
-        titleLabel: `${d.title}-Ep-${ep.num}`,
-      }),
-    }));
+    const episodes = raw.episodes.map((ep) => {
+      const epKey = `${slug}:${crypto
+        .createHash("sha256")
+        .update(String(ep.serverToken || ep.num))
+        .digest("hex")
+        .slice(0, 12)}`;
+      return {
+        num: ep.num,
+        title: ep.title,
+        hasSub: ep.sub,
+        hasDub: ep.dub,
+        token: vault.seal(
+          sid,
+          "ep",
+          {
+            serverToken: ep.serverToken,
+            slug,
+            epKey,
+            titleLabel: `${d.title}-Ep-${ep.num}`,
+          },
+          EP_TOKEN_TTL_MS,
+          { ep: epKey }
+        ),
+      };
+    });
 
     res.json({
       slug,
@@ -495,6 +572,7 @@ app.post("/api/playback/options", async (req, res) => {
     const epToken = typeof req.body?.epToken === "string" ? req.body.epToken : "";
     const epData = vault.open(epToken, req.session.id, "ep");
     if (!epData || !epData.serverToken) {
+      await recordAbuseFailure(req.clientIp, "invalid_ep_token", req.session.id);
       return res.status(403).json({ error: "Session expired" });
     }
 
@@ -508,11 +586,18 @@ app.post("/api/playback/options", async (req, res) => {
     const sealGroup = (list) =>
       list.map((sv, idx) => ({
         label: `Source ${idx + 1}`,
-        token: vault.seal(sid, "srv", {
-          linkId: sv.linkId,
-          watchSlug: epData.slug,
-          titleLabel: epData.titleLabel,
-        }),
+        token: vault.seal(
+          sid,
+          "srv",
+          {
+            linkId: sv.linkId,
+            watchSlug: epData.slug,
+            epKey: epData.epKey || "",
+            titleLabel: epData.titleLabel,
+          },
+          SRV_TOKEN_TTL_MS,
+          { ep: epData.epKey || "" }
+        ),
       }));
 
     res.json({
@@ -527,41 +612,185 @@ app.post("/api/playback/options", async (req, res) => {
 app.post("/api/playback/source", async (req, res) => {
   try {
     const sourceToken = typeof req.body?.sourceToken === "string" ? req.body.sourceToken : "";
-    const srvData = vault.open(sourceToken, req.session.id, "srv");
+    const meta = vault.openWithMeta(sourceToken, req.session.id, ["srv"]);
+    const srvData = meta?.data;
     if (!srvData || !srvData.linkId) {
+      await recordAbuseFailure(req.clientIp, "invalid_source_token", req.session.id);
       return res.status(403).json({ error: "Source expired" });
     }
 
     const sealed = await resolveSealedStream({
       linkId: srvData.linkId,
       watchSlug: srvData.watchSlug,
+      epKey: srvData.epKey || meta.ep || "",
       sid: req.session.id,
+      clientIp: req.clientIp,
       titleLabel: srvData.titleLabel,
     });
 
     res.json(sealed);
-  } catch {
+  } catch (err) {
+    if (err instanceof PlaybackLimitError) {
+      res.setHeader("Retry-After", String(err.retryAfter || 30));
+      return res.status(429).json({ error: err.message });
+    }
     res.status(502).json({ error: "Stream unavailable" });
   }
 });
 
-app.use(["/m/", "/sg/", "/v/", "/img/"], mediaLimiter);
-app.use("/d/", downloadLimiter);
+app.post("/api/playback/renew", async (req, res) => {
+  try {
+    const grantToken = typeof req.body?.grantToken === "string" ? req.body.grantToken : "";
+    const grantMeta = vault.openWithMeta(grantToken, req.session.id, ["grant"]);
+    const grant = grantMeta?.data;
+    if (!grant || !grant.gid || !grant.masterUrl) {
+      await recordAbuseFailure(req.clientIp, "invalid_grant_renew", req.session.id);
+      return res.status(403).json({ error: "Playback grant expired" });
+    }
+
+    const bwState = await flushBandwidthToRedis(req.clientIp);
+    if (bwState.exceeded) {
+      recordSecurityEvent("bandwidth_quota_exceeded", {
+        ip: req.clientIp,
+        sid: req.session.id,
+        usedBytes: bwState.usedBytes,
+      });
+      res.setHeader("Retry-After", "3600");
+      return res.status(429).json({ error: "Daily bandwidth quota reached" });
+    }
+
+    const streamLimit = await registerConcurrentStream({
+      ip: req.clientIp,
+      sid: req.session.id,
+      gid: grant.gid,
+      ttlSec: 180,
+    });
+    if (!streamLimit.allowed) {
+      res.setHeader("Retry-After", String(streamLimit.retryAfter || 30));
+      return res.status(429).json({ error: "Concurrent playback limit reached" });
+    }
+
+    const bindOpts = { ep: grantMeta.ep || grant.ep || "", gid: grant.gid };
+    let freshPath = null;
+
+    if (req.body?.targetPath !== undefined) {
+      const parsed = parseMediaPathToken(req.body.targetPath);
+      if (!parsed) {
+        await recordAbuseFailure(req.clientIp, "malformed_renew_target", req.session.id);
+        return res.status(403).json({ error: "Invalid media target" });
+      }
+      const targetMeta = vault.openWithMeta(parsed.id, req.session.id, [parsed.kind], {
+        allowExpired: true,
+      });
+      if (
+        !targetMeta?.data ||
+        targetMeta.gid !== grant.gid ||
+        targetMeta.ep !== bindOpts.ep
+      ) {
+        recordSecurityEvent("cross_grant_renew_blocked", {
+          ip: req.clientIp,
+          sid: req.session.id,
+          kind: parsed.kind,
+        });
+        await recordAbuseFailure(req.clientIp, "cross_grant_renew", req.session.id);
+        return res.status(403).json({ error: "Token mismatch" });
+      }
+
+      if (parsed.kind === "m3u8") {
+        const nid = vault.seal(req.session.id, "m3u8", targetMeta.data, MANIFEST_TOKEN_TTL_MS, bindOpts);
+        freshPath = `/m/${nid}.m3u8`;
+      } else if (parsed.kind === "seg") {
+        const nid = vault.seal(req.session.id, "seg", targetMeta.data, SEGMENT_TOKEN_TTL_MS, bindOpts);
+        freshPath = `/sg/${nid}`;
+      } else if (parsed.kind === "vtt") {
+        const nid = vault.seal(req.session.id, "vtt", targetMeta.data, VTT_TOKEN_TTL_MS, bindOpts);
+        freshPath = `/v/${nid}.vtt`;
+      } else if (parsed.kind === "dl") {
+        const nid = vault.seal(req.session.id, "dl", targetMeta.data, DL_TOKEN_TTL_MS, bindOpts);
+        freshPath = `/d/${nid}`;
+      }
+    }
+
+    const masterId = vault.seal(
+      req.session.id,
+      "m3u8",
+      { url: grant.masterUrl, ref: grant.ref },
+      MANIFEST_TOKEN_TTL_MS,
+      bindOpts
+    );
+
+    return res.json({
+      freshPath,
+      streamUrl: `/m/${masterId}.m3u8`,
+      tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
+      manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
+    });
+  } catch {
+    return res.status(502).json({ error: "Renewal failed" });
+  }
+});
+
 registerVaultMediaRoutes(app);
 
-app.use("/api/", (_req, res) => {
+app.all("/api/meta", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/home", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/row/:tab", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/search", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/browse", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/surprise", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/schedule", methodNotAllowed("GET, HEAD"));
+app.all("/api/title/:slug", methodNotAllowed("GET, HEAD"));
+app.all("/api/playback/options", methodNotAllowed("POST"));
+app.all("/api/playback/source", methodNotAllowed("POST"));
+app.all("/api/playback/renew", methodNotAllowed("POST"));
+
+app.use("/api/", requireCatalogAuth, (_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
 
+app.get("/favicon.ico", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.status(204).end();
+});
+
 app.get("*", (req, res) => {
-  ensureSessionCookie(req, res);
+  if (!isSpaRoute(req.path)) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(404).type("text/plain").send("Not found");
+  }
   res.setHeader("Cache-Control", "no-store");
-  res.type("html").send(INDEX_HTML);
+  return res.type("html").send(INDEX_HTML_DOC);
+});
+
+app.all("*", (_req, res) => {
+  res.setHeader("Allow", "GET, HEAD");
+  return res.status(405).type("text/plain").send("Method not allowed");
+});
+
+app.use((err, req, res, _next) => {
+  const isTooLarge = err?.type === "entity.too.large" || err?.status === 413;
+  const isBadJson = err?.type === "entity.parse.failed" || (err instanceof SyntaxError && err?.status === 400);
+  const status = isTooLarge ? 413 : isBadJson ? 400 : 500;
+  const msg = isTooLarge
+    ? "Payload too large"
+    : isBadJson
+    ? "Invalid JSON payload"
+    : "Internal server error";
+  const label = err?.type || err?.name || "Error";
+  console.error(`[server] ${req.method} ${req.path} -> ${status} (${label})`);
+  if (!IS_PRODUCTION && status === 500 && err?.message) {
+    console.error(`[server] detail: ${err.message}`);
+  }
+  if (res.headersSent) return;
+  if (req.path.startsWith("/api/")) {
+    return res.status(status).json({ error: msg });
+  }
+  return res.status(status).type("text/plain").send(msg);
 });
 
 export default app;
 
-if (!IS_VERCEL) {
+if (!IS_VERCEL && process.env.ANISORA_NO_LISTEN !== "1") {
   app.listen(PORT, HOST, () => {
     console.log(`AniSora server listening on http://${HOST}:${PORT}`);
   });

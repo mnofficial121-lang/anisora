@@ -33,8 +33,11 @@ This repository is configured with `api/index.js`, `vercel.json`, `src/html.js`,
    - `STREAM_AES_KEY`
    - `STREAM_AES_IV`
    - `CDN_TOKEN_SECRET`
-   - `SESSION_SECRET` *(generate any random 64-character hex string)*
+   - `SESSION_SECRET` *(required independent 64-char random hex secret; generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Changing this value invalidates active user sessions and media tokens.)*
+   - `TURNSTILE_SITE_KEY` & `TURNSTILE_SECRET_KEY` *(free Cloudflare Turnstile widget keys bound to your production domains; dummy test keys are rejected in Vercel production)*
+   - `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` *(free-tier Upstash Redis REST database for cross-instance rate limits, atomic nonce replay protection, and bandwidth/concurrency tracking)*
+   - `ALLOWED_APP_HOSTS` *(comma-separated allowed hostnames, e.g. `www.skyeverse.in,anisora-seven.vercel.app`)*
 4. Deploy. `HTTPS` (`Secure` cookies + `HSTS`) and `trust proxy` activate automatically when running on Vercel.
 
 > [!NOTE]
-> Standard HLS video playback (`/m/*`, `/sg/*`, `/v/*`) runs cleanly within Vercel serverless streaming/function limits; however, full-episode `.ts` concatenation downloads (`/d/:id`, often 150–400 MB) may exceed Vercel Hobby execution duration limits on long episodes.
+> Standard HLS video playback (`/m/*`, `/sg/*`, `/v/*`) uses zero per-segment Redis requests and renews short-lived tokens seamlessly during playback; however, full-episode `.ts` concatenation downloads (`/d/:id`, often 150–400 MB) remain constrained by Vercel Hobby 30s execution duration limits on long episodes unless disabled via `EMERGENCY_DISABLE_DOWNLOADS=1`.

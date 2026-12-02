@@ -1,11 +1,28 @@
+import crypto from "node:crypto";
 import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
-import { decryptMegaplayEnc } from "./crypto.js";
+import { b64url, decryptMegaplayEnc } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
-import { vault } from "./security.js";
+import { registerConcurrentStream } from "./redis.js";
+import {
+  DL_TOKEN_TTL_MS,
+  MANIFEST_TOKEN_TTL_MS,
+  PLAY_GRANT_TTL_MS,
+  SEGMENT_TOKEN_TTL_MS,
+  VTT_TOKEN_TTL_MS,
+  vault,
+} from "./security.js";
 import { upstream } from "./upstream.js";
 
 const MAX_EMBED_BYTES = 1 * 1024 * 1024;
 const MAX_SOURCES_BYTES = 1 * 1024 * 1024;
+
+export class PlaybackLimitError extends Error {
+  constructor(message, retryAfter = 30) {
+    super(message);
+    this.status = 429;
+    this.retryAfter = retryAfter;
+  }
+}
 
 function normalizeInterval(arrOrObj) {
   if (Array.isArray(arrOrObj) && arrOrObj.length >= 2) {
@@ -24,7 +41,30 @@ function normalizeInterval(arrOrObj) {
   return null;
 }
 
-export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }) {
+export async function resolveSealedStream({
+  linkId,
+  watchSlug,
+  epKey = "",
+  sid,
+  clientIp = "",
+  titleLabel,
+}) {
+  const gid = b64url(crypto.randomBytes(12));
+  const streamLimit = await registerConcurrentStream({
+    ip: clientIp,
+    sid,
+    gid,
+    ttlSec: 180,
+  });
+  if (!streamLimit.allowed) {
+    throw new PlaybackLimitError(
+      streamLimit.reason === "QUOTA"
+        ? "Daily streaming quota reached"
+        : "Concurrent playback limit reached",
+      streamLimit.retryAfter || 30
+    );
+  }
+
   const refererPath = watchSlug ? `/watch/${watchSlug}` : "/home";
   const serverRes = await upstream.fetchAjax(
     `/ajax/server?get=${encodeURIComponent(linkId)}`,
@@ -37,7 +77,7 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
   }
 
   const parsedEmbed = await assertSafeHttpsTarget(embedUrl, ALLOWED_EMBED_HOSTS);
-  const embedOrigin = parsedEmbed.origin;
+  const embedOrigin = parsedEmbed.origin || parsedEmbed.url.origin;
 
   const { res: embedPageRes } = await safeFetch(
     embedUrl,
@@ -115,7 +155,8 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
   await assertSafeHttpsTarget(rawMasterUrl);
 
   const embedRef = `${embedOrigin}/`;
-  const m3u8Id = vault.seal(sid, "m3u8", { url: rawMasterUrl, ref: embedRef });
+  const bindOpts = { ep: epKey || String(watchSlug || ""), gid };
+  const m3u8Id = vault.seal(sid, "m3u8", { url: rawMasterUrl, ref: embedRef }, MANIFEST_TOKEN_TTL_MS, bindOpts);
   const dlId = vault.seal(
     sid,
     "dl",
@@ -124,7 +165,8 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
       ref: embedRef,
       filename: titleLabel || "AniSora-Episode",
     },
-    2 * 60 * 60 * 1000
+    DL_TOKEN_TTL_MS,
+    bindOpts
   );
 
   const tracks = [];
@@ -137,18 +179,30 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
       continue;
     }
     if (t.kind === "thumbnails") {
-      const vttId = vault.seal(sid, "vtt", {
-        url: t.file,
-        ref: embedRef,
-        isThumbs: true,
-      });
+      const vttId = vault.seal(
+        sid,
+        "vtt",
+        {
+          url: t.file,
+          ref: embedRef,
+          isThumbs: true,
+        },
+        VTT_TOKEN_TTL_MS,
+        bindOpts
+      );
       thumbsUrl = `/v/${vttId}.vtt`;
     } else if (t.kind === "captions" || t.kind === "subtitles") {
-      const vttId = vault.seal(sid, "vtt", {
-        url: t.file,
-        ref: embedRef,
-        isThumbs: false,
-      });
+      const vttId = vault.seal(
+        sid,
+        "vtt",
+        {
+          url: t.file,
+          ref: embedRef,
+          isThumbs: false,
+        },
+        VTT_TOKEN_TTL_MS,
+        bindOpts
+      );
       tracks.push({
         label: t.label || "Subtitles",
         url: `/v/${vttId}.vtt`,
@@ -157,6 +211,20 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
     }
   }
 
+  const grantToken = vault.seal(
+    sid,
+    "grant",
+    {
+      gid,
+      ep: bindOpts.ep,
+      slug: watchSlug,
+      masterUrl: rawMasterUrl,
+      ref: embedRef,
+    },
+    PLAY_GRANT_TTL_MS,
+    bindOpts
+  );
+
   const ajaxSkip = serverRes?.result?.skip_data || {};
   const intro = normalizeInterval(ajaxSkip.intro) || normalizeInterval(srcJson.intro);
   const outro = normalizeInterval(ajaxSkip.outro) || normalizeInterval(srcJson.outro);
@@ -164,6 +232,9 @@ export async function resolveSealedStream({ linkId, watchSlug, sid, titleLabel }
   return {
     streamUrl: `/m/${m3u8Id}.m3u8`,
     downloadUrl: `/d/${dlId}`,
+    grantToken,
+    tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
+    manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
     tracks,
     thumbsUrl,
     skip: { intro, outro },

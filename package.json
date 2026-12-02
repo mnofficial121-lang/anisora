@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test tests/security.test.mjs"
   },
   "dependencies": {
     "cheerio": "^1.0.0",

@@ -1,41 +1,44 @@
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import {
-  CDN_TOKEN_SECRET,
+  ALLOWED_APP_HOSTS,
+  CANONICAL_APP_ORIGIN,
+  IS_PRODUCTION,
   IS_VERCEL,
-  MEGAPLAY_AES_IV,
-  MEGAPLAY_AES_KEY,
   SESSION_SECRET,
-  VRF_KEY,
 } from "./config.js";
 import { b64url } from "./crypto.js";
+import { recordSecurityEvent } from "./monitor.js";
+import {
+  enforceDistributedApiGate,
+  getEffectiveEmergencyControls,
+  isIpSoftBlockedInInstance,
+  recordAbuseFailure,
+} from "./redis.js";
+import { verifyTurnstileToken } from "./turnstile.js";
 
 const SESSION_COOKIE_NAME = "__as_sid";
-const MASTER_KEY = SESSION_SECRET
-  ? crypto.createHash("sha256").update(SESSION_SECRET).digest()
-  : VRF_KEY
-  ? crypto
-      .createHmac("sha256", VRF_KEY)
-      .update(`${MEGAPLAY_AES_KEY}:${MEGAPLAY_AES_IV}:${CDN_TOKEN_SECRET}:anisora-master`)
-      .digest()
-  : crypto.randomBytes(32);
+const MASTER_KEY =
+  SESSION_SECRET && SESSION_SECRET.length >= 32
+    ? crypto.createHash("sha256").update(SESSION_SECRET).digest()
+    : null;
 
-const usedNonces = new Map();
-const sessionImageIndex = new Map(); // Per-instance memo: `${sid}\n${url}` -> opaqueId
+const sessionImageIndex = new Map(); // Per-instance memo: `${sid}\n${url}` -> { id, exp }
 
-const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
-const SESSION_RENEW_WINDOW_MS = 30 * 60 * 1000;
-const NONCE_TTL_MS = 65 * 1000;
-const MAX_NONCES = 20000;
+export const SESSION_TTL_MS = 15 * 60 * 1000;
+export const SESSION_MAX_LIFETIME_MS = 90 * 60 * 1000;
+export const API_TIMESTAMP_WINDOW_MS = 15 * 1000;
+
+export const EP_TOKEN_TTL_MS = 30 * 60 * 1000;
+export const SRV_TOKEN_TTL_MS = 20 * 60 * 1000;
+export const PLAY_GRANT_TTL_MS = 45 * 60 * 1000;
+export const MANIFEST_TOKEN_TTL_MS = 5 * 60 * 1000;
+export const SEGMENT_TOKEN_TTL_MS = 3 * 60 * 1000;
+export const VTT_TOKEN_TTL_MS = 10 * 60 * 1000;
+export const DL_TOKEN_TTL_MS = 3 * 60 * 1000;
+export const IMG_TOKEN_TTL_MS = 45 * 60 * 1000;
+
 const MAX_IMG_INDEX = 10000;
-const MAX_BUCKETS = 10000;
-
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, exp] of usedNonces) {
-    if (exp <= now) usedNonces.delete(k);
-  }
-}, 60_000).unref();
 
 function fromB64url(str) {
   const s = String(str).replace(/-/g, "+").replace(/_/g, "/");
@@ -44,6 +47,9 @@ function fromB64url(str) {
 }
 
 function sealEnvelope(payload) {
+  if (!MASTER_KEY) {
+    throw new Error("Session encryption unavailable");
+  }
   const raw = Buffer.from(JSON.stringify(payload), "utf8");
   const compressed = zlib.deflateRawSync(raw, { level: 6 });
   const iv = crypto.randomBytes(12);
@@ -54,7 +60,7 @@ function sealEnvelope(payload) {
 }
 
 function openEnvelope(token) {
-  if (!token || typeof token !== "string" || token.length > 4096) return null;
+  if (!MASTER_KEY || !token || typeof token !== "string" || token.length > 4096) return null;
   try {
     const raw = fromB64url(token);
     if (raw.length < 29) return null;
@@ -69,6 +75,29 @@ function openEnvelope(token) {
   } catch {
     return null;
   }
+}
+
+export function timingSafeEqualStr(aStr, bStr) {
+  const a = Buffer.from(String(aStr || ""), "utf8");
+  const b = Buffer.from(String(bStr || ""), "utf8");
+  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Extracts verified client IP using Vercel-overwritten headers when on Vercel,
+ * avoiding blind trust of spoofable X-Forwarded-For values.
+ */
+export function getClientIp(req) {
+  if (IS_VERCEL) {
+    const vff = String(req.headers["x-vercel-forwarded-for"] || "").split(",")[0].trim();
+    if (vff) return vff;
+    const xri = String(req.headers["x-real-ip"] || "").trim();
+    if (xri) return xri;
+  }
+  if (process.env.TRUST_PROXY === "1" && req.ip) {
+    return String(req.ip);
+  }
+  return String(req.socket?.remoteAddress || req.ip || "127.0.0.1");
 }
 
 function hashUa(req) {
@@ -103,35 +132,51 @@ function isHttpsRequest(req) {
   );
 }
 
-function isSameOriginHeader(req) {
-  const sfs = req.headers["sec-fetch-site"];
-  if (sfs && sfs !== "same-origin") {
-    return false;
-  }
-  const host = String(req.headers["x-forwarded-host"] || req.headers.host || "")
-    .split(",")[0]
-    .trim();
-  if (!host) return false;
+export function getNormalizedAppHost(req) {
+  const hostHeader = String(req.headers.host || "").split(",")[0].trim().toLowerCase();
+  const xfHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim().toLowerCase();
 
-  const origin = req.headers.origin;
-  if (origin) {
-    try {
-      if (new URL(origin).host !== host) return false;
-    } catch {
-      return false;
+  // Reject conflicting Host vs X-Forwarded-Host header smuggling
+  if (!IS_VERCEL && xfHost && hostHeader && xfHost !== hostHeader) {
+    return { host: "", hostname: "", mismatch: true };
+  }
+
+  const effective = (IS_VERCEL ? xfHost || hostHeader : hostHeader).replace(/\.$/, "");
+  const hostname = effective.includes(":") && !effective.startsWith("[")
+    ? effective.split(":")[0]
+    : effective;
+  return { host: effective, hostname, mismatch: false };
+}
+
+export function enforceAppHostMiddleware(req, res, next) {
+  const { host, hostname, mismatch } = getNormalizedAppHost(req);
+  if (mismatch || !host) {
+    recordSecurityEvent("disallowed_app_host", { ip: getClientIp(req), reason: "host_mismatch" });
+    return res.status(403).type("text/plain").send("Forbidden host");
+  }
+
+  const isAllowed =
+    ALLOWED_APP_HOSTS.size === 0 ||
+    ALLOWED_APP_HOSTS.has(host) ||
+    ALLOWED_APP_HOSTS.has(hostname);
+
+  if (!isAllowed) {
+    recordSecurityEvent("disallowed_app_host", { ip: getClientIp(req), host: hostname });
+    if (
+      process.env.REDIRECT_TO_CANONICAL === "1" &&
+      CANONICAL_APP_ORIGIN &&
+      req.method === "GET" &&
+      !req.path.startsWith("/api/") &&
+      !/^\/(m|sg|v|img|d)\//.test(req.path)
+    ) {
+      try {
+        const dest = new URL(req.originalUrl || "/", CANONICAL_APP_ORIGIN).toString();
+        return res.redirect(308, dest);
+      } catch {}
     }
+    return res.status(403).type("text/plain").send("Forbidden host");
   }
-
-  const referer = req.headers.referer;
-  if (referer) {
-    try {
-      if (new URL(referer).host !== host) return false;
-    } catch {
-      return false;
-    }
-  }
-
-  return sfs === "same-origin" || Boolean(origin) || Boolean(referer);
+  next();
 }
 
 export function securityHeadersMiddleware(req, res, next) {
@@ -154,12 +199,13 @@ export function securityHeadersMiddleware(req, res, next) {
     "Content-Security-Policy",
     [
       "default-src 'self'",
-      "script-src 'self'",
+      "script-src 'self' https://challenges.cloudflare.com",
+      "frame-src https://challenges.cloudflare.com",
       "worker-src 'self' blob:",
       "style-src 'self'",
       "img-src 'self' data: blob:",
       "media-src 'self' blob:",
-      "connect-src 'self'",
+      "connect-src 'self' https://challenges.cloudflare.com",
       "font-src 'self'",
       "object-src 'none'",
       "frame-ancestors 'none'",
@@ -174,165 +220,326 @@ export function securityHeadersMiddleware(req, res, next) {
   next();
 }
 
-export function createRateLimiter({ windowMs, max }) {
-  const buckets = new Map();
-  setInterval(() => {
-    const now = Date.now();
-    for (const [key, b] of buckets) {
-      if (b.resetAt <= now) buckets.delete(key);
-    }
-  }, Math.min(windowMs, 60_000)).unref();
-
-  return (req, res, next) => {
-    const ip = req.ip || req.socket?.remoteAddress || "unknown";
-    const key = `${ip}`;
-    const now = Date.now();
-    let bucket = buckets.get(key);
-    if (!bucket || bucket.resetAt <= now) {
-      if (!bucket && buckets.size >= MAX_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest) buckets.delete(oldest);
-      }
-      bucket = { count: 0, resetAt: now + windowMs };
-      buckets.set(key, bucket);
-    }
-    bucket.count += 1;
-    if (bucket.count > max) {
-      return res.status(429).json({ error: "Too many requests" });
-    }
-    next();
-  };
-}
-
 function getAuthenticatedSession(req) {
   const cookies = parseCookies(req);
   const p = openEnvelope(cookies[SESSION_COOKIE_NAME]);
-  if (!p || typeof p.i !== "string" || typeof p.k !== "string") return null;
+  if (
+    !p ||
+    typeof p.i !== "string" ||
+    typeof p.c !== "string" ||
+    !Array.isArray(p.s) ||
+    p.v !== 1
+  ) {
+    return null;
+  }
   if (p.u !== hashUa(req)) return null;
-  if (!Number.isFinite(p.e) || p.e <= Date.now()) return null;
+  const now = Date.now();
+  if (!Number.isFinite(p.e) || p.e <= now) return null;
+  if (!Number.isFinite(p.m) || p.m <= now) return null;
   return {
     id: p.i,
-    clientSecret: p.k,
+    csrfToken: p.c,
     uaHash: p.u,
+    scopes: p.s,
     exp: p.e,
+    maxExp: p.m,
+    verified: true,
   };
 }
 
-export function ensureSessionCookie(req, res) {
-  const existing = getAuthenticatedSession(req);
-  if (existing && existing.exp - Date.now() > SESSION_RENEW_WINDOW_MS) {
-    return existing;
+function issueSessionCookie(res, req, { sid, uaHash, maxExp, emergency }) {
+  const now = Date.now();
+  const effectiveTtl = emergency.challengeAll
+    ? Math.min(SESSION_TTL_MS, 5 * 60 * 1000)
+    : SESSION_TTL_MS;
+  const exp = Math.min(maxExp, now + effectiveTtl);
+  const csrfToken = b64url(crypto.randomBytes(24));
+  const scopes = ["catalog:read", "playback:resolve", "media:play"];
+  if (!emergency.disableDownloads) {
+    scopes.push("media:download");
   }
 
-  const now = Date.now();
-  const sid = b64url(crypto.randomBytes(18));
-  const clientSecret = b64url(crypto.randomBytes(32));
-  const uaHash = hashUa(req);
-  const exp = now + SESSION_TTL_MS;
+  const cookieVal = sealEnvelope({
+    i: sid,
+    c: csrfToken,
+    u: uaHash,
+    s: scopes,
+    e: exp,
+    m: maxExp,
+    v: 1,
+  });
 
-  const cookieVal = sealEnvelope({ i: sid, k: clientSecret, u: uaHash, e: exp });
   res.cookie(SESSION_COOKIE_NAME, cookieVal, {
     httpOnly: true,
     sameSite: "strict",
     secure: isHttpsRequest(req),
     path: "/",
-    maxAge: SESSION_TTL_MS,
+    maxAge: Math.max(1000, exp - now),
   });
 
-  return { id: sid, clientSecret, uaHash, exp };
+  return {
+    id: sid,
+    csrfToken,
+    scopes,
+    exp,
+    maxExp,
+    ttlMs: Math.max(1000, exp - now),
+  };
 }
 
 /**
- * Requires a valid pre-session cookie issued on GET / document delivery
- * plus same-origin headers before returning the ephemeral API signing secret.
+ * Grants a short-lived, scoped anonymous session ONLY after distributed rate-limit
+ * enforcement and mandatory server-side Cloudflare Turnstile verification.
  */
-export function handleSessionInit(req, res) {
-  if (!isSameOriginHeader(req)) {
+export async function handleSessionInit(req, res) {
+  if (req.headers["sec-fetch-site"] === "cross-site") {
     return res.status(403).json({ error: "Forbidden" });
   }
-  const session = getAuthenticatedSession(req);
-  if (!session) {
-    return res.status(401).json({ error: "Session required" });
+
+  const ip = getClientIp(req);
+  const gate = await enforceDistributedApiGate({
+    ip,
+    tier: "session_init",
+    max: 15,
+    windowSec: 60,
+  });
+
+  if (gate.unavailable) {
+    return res.status(503).json({ error: "Service temporarily unavailable" });
   }
+  if (!gate.allowed) {
+    if (gate.retryAfter) res.setHeader("Retry-After", String(gate.retryAfter));
+    return res.status(429).json({ error: "Too many requests" });
+  }
+
+  const { hostname } = getNormalizedAppHost(req);
+  const tsCheck = await verifyTurnstileToken({
+    token: req.body?.turnstileToken,
+    remoteIp: ip,
+    requestHost: hostname,
+    expectedAction: "session_init",
+  });
+
+  if (!tsCheck.ok) {
+    await recordAbuseFailure(ip, "turnstile_failed");
+    return res.status(tsCheck.status || 403).json({
+      error: tsCheck.reason || "Verification required",
+      requireTurnstile: true,
+    });
+  }
+
+  const now = Date.now();
+  const sid = b64url(crypto.randomBytes(18));
+  const uaHash = hashUa(req);
+  const maxExp = now + SESSION_MAX_LIFETIME_MS;
+  const emergency = getEffectiveEmergencyControls();
+
+  const issued = issueSessionCookie(res, req, { sid, uaHash, maxExp, emergency });
   return res.json({
-    token: session.clientSecret,
-    ttl: SESSION_TTL_MS,
+    csrfToken: issued.csrfToken,
+    expiresAt: issued.exp,
+    maxExpiresAt: issued.maxExp,
+    ttlMs: issued.ttlMs,
+    scopes: issued.scopes,
+    verified: true,
   });
 }
 
-export function requireApiAuth(req, res, next) {
-  if (!isSameOriginHeader(req)) {
+/**
+ * Silently extends a valid Turnstile-verified session in 15m increments up to its
+ * 90m absolute ceiling without interrupting active playback.
+ */
+export async function handleSessionRenew(req, res) {
+  if (req.headers["sec-fetch-site"] === "cross-site") {
     return res.status(403).json({ error: "Forbidden" });
   }
+
+  const ip = getClientIp(req);
   const session = getAuthenticatedSession(req);
   if (!session) {
-    return res.status(401).json({ error: "Session expired" });
+    return res.status(401).json({ error: "Verification required", requireTurnstile: true });
   }
 
-  const tsStr = String(req.headers["x-api-ts"] || "");
-  const nonce = String(req.headers["x-api-nonce"] || "");
-  const sig = String(req.headers["x-api-sig"] || "");
+  const emergency = getEffectiveEmergencyControls();
+  if (emergency.challengeAll) {
+    return res.status(401).json({ error: "Fresh verification required", requireTurnstile: true });
+  }
 
+  const csrfHdr = String(req.headers["x-session-csrf"] || "");
+  if (!timingSafeEqualStr(csrfHdr, session.csrfToken)) {
+    await recordAbuseFailure(ip, "bad_csrf_renew", session.id);
+    return res.status(403).json({ error: "Forbidden" });
+  }
+
+  const tsStr = String(req.headers["x-req-ts"] || "");
+  const nonce = String(req.headers["x-req-id"] || "");
   const ts = Number(tsStr);
-  const now = Date.now();
-  if (!Number.isFinite(ts) || Math.abs(now - ts) > 30_000) {
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > API_TIMESTAMP_WINDOW_MS) {
     return res.status(403).json({ error: "Request expired" });
   }
   if (!/^[a-zA-Z0-9_-]{12,64}$/.test(nonce)) {
     return res.status(403).json({ error: "Invalid request proof" });
   }
 
-  const nonceKey = `${session.id}:${nonce}`;
-  if (usedNonces.has(nonceKey)) {
-    return res.status(403).json({ error: "Replay rejected" });
+  const gate = await enforceDistributedApiGate({
+    ip,
+    sid: session.id,
+    nonce,
+    tier: "session_renew",
+    max: 24,
+    windowSec: 60,
+  });
+
+  if (gate.unavailable) {
+    return res.status(503).json({ error: "Service temporarily unavailable" });
+  }
+  if (!gate.allowed) {
+    if (gate.reason === "REPLAY") {
+      await recordAbuseFailure(ip, "replay_renew", session.id);
+      return res.status(403).json({ error: "Replay rejected" });
+    }
+    if (gate.retryAfter) res.setHeader("Retry-After", String(gate.retryAfter));
+    return res.status(429).json({ error: "Too many requests" });
   }
 
-  const bodyText =
-    req.method === "POST" || req.method === "PUT" || req.method === "PATCH"
-      ? req.rawBody || ""
-      : "";
-  const bodyHash = crypto.createHash("sha256").update(bodyText).digest("hex");
-  const canonical = `${req.method.toUpperCase()}\n${req.originalUrl}\n${tsStr}\n${nonce}\n${bodyHash}`;
-  const expectedSig = b64url(
-    crypto.createHmac("sha256", session.clientSecret).update(canonical).digest()
-  );
-
-  const a = Buffer.from(sig, "utf8");
-  const b = Buffer.from(expectedSig, "utf8");
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(403).json({ error: "Invalid signature" });
+  if (session.maxExp - Date.now() < 60_000) {
+    return res.status(401).json({ error: "Session ceiling reached", requireTurnstile: true });
   }
 
-  if (usedNonces.size >= MAX_NONCES) {
-    const oldest = usedNonces.keys().next().value;
-    if (oldest) usedNonces.delete(oldest);
-  }
-  usedNonces.set(nonceKey, now + NONCE_TTL_MS);
-  req.session = session;
-  next();
+  const issued = issueSessionCookie(res, req, {
+    sid: session.id,
+    uaHash: session.uaHash,
+    maxExp: session.maxExp,
+    emergency,
+  });
+
+  return res.json({
+    csrfToken: issued.csrfToken,
+    expiresAt: issued.exp,
+    maxExpiresAt: issued.maxExp,
+    ttlMs: issued.ttlMs,
+    scopes: issued.scopes,
+    verified: true,
+  });
 }
 
-export function requireMediaAuth(req, res, next) {
-  if (!isSameOriginHeader(req)) {
-    return res.status(403).send("Forbidden");
-  }
-  const session = getAuthenticatedSession(req);
-  if (!session) {
-    return res.status(403).send("Session invalid");
-  }
-  req.session = session;
-  next();
+export function requireApiAuth(
+  requiredScope = "catalog:read",
+  { tier = "api", max = 120, windowSec = 60, trackTitleCrawl = false } = {}
+) {
+  return async (req, res, next) => {
+    if (req.headers["sec-fetch-site"] === "cross-site") {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const ip = getClientIp(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      await recordAbuseFailure(ip, "missing_or_expired_session");
+      return res.status(401).json({ error: "Session expired", requireTurnstile: true });
+    }
+
+    if (requiredScope && !session.scopes.includes(requiredScope)) {
+      return res.status(403).json({ error: "Insufficient scope" });
+    }
+
+    const csrfHdr = String(req.headers["x-session-csrf"] || "");
+    if (!timingSafeEqualStr(csrfHdr, session.csrfToken)) {
+      await recordAbuseFailure(ip, "invalid_csrf", session.id);
+      return res.status(403).json({ error: "Invalid session proof" });
+    }
+
+    const tsStr = String(req.headers["x-req-ts"] || "");
+    const nonce = String(req.headers["x-req-id"] || "");
+    const ts = Number(tsStr);
+    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > API_TIMESTAMP_WINDOW_MS) {
+      await recordAbuseFailure(ip, "expired_ts", session.id);
+      return res.status(403).json({ error: "Request expired" });
+    }
+    if (!/^[a-zA-Z0-9_-]{12,64}$/.test(nonce)) {
+      await recordAbuseFailure(ip, "malformed_nonce", session.id);
+      return res.status(403).json({ error: "Invalid request proof" });
+    }
+
+    const titleSlug = trackTitleCrawl && typeof req.params?.slug === "string"
+      ? req.params.slug.slice(0, 120)
+      : "";
+
+    const gate = await enforceDistributedApiGate({
+      ip,
+      sid: session.id,
+      nonce,
+      tier,
+      max,
+      windowSec,
+      titleSlug,
+    });
+
+    if (gate.unavailable) {
+      return res.status(503).json({ error: "Service temporarily unavailable" });
+    }
+    if (!gate.allowed) {
+      if (gate.reason === "REPLAY") {
+        recordSecurityEvent("replay_detected", { ip, sid: session.id, path: req.path });
+        await recordAbuseFailure(ip, "api_replay", session.id);
+        return res.status(403).json({ error: "Replay rejected" });
+      }
+      if (gate.retryAfter) res.setHeader("Retry-After", String(gate.retryAfter));
+      return res.status(429).json({ error: "Too many requests" });
+    }
+
+    req.session = session;
+    req.clientIp = ip;
+    next();
+  };
+}
+
+export function requireMediaAuth(requiredScope = "media:play") {
+  return async (req, res, next) => {
+    const emergency = getEffectiveEmergencyControls();
+    if (emergency.blockMedia && !req.path.startsWith("/img/")) {
+      return res.status(503).send("Media temporarily unavailable");
+    }
+    if (requiredScope === "media:download" && emergency.disableDownloads) {
+      return res.status(503).send("Downloads temporarily disabled");
+    }
+
+    if (req.headers["sec-fetch-site"] === "cross-site") {
+      return res.status(403).send("Forbidden");
+    }
+
+    const ip = getClientIp(req);
+    if (isIpSoftBlockedInInstance(ip)) {
+      res.setHeader("Retry-After", "60");
+      return res.status(429).send("Too many requests");
+    }
+
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      await recordAbuseFailure(ip, "media_unauth");
+      return res.status(403).send("Session invalid");
+    }
+    if (requiredScope && !session.scopes.includes(requiredScope)) {
+      return res.status(403).send("Forbidden");
+    }
+
+    req.session = session;
+    req.clientIp = ip;
+    next();
+  };
 }
 
 /**
- * Stateless AES-256-GCM encrypted vault so media tokens, episodes,
- * servers, images, and segments work across cold-starts and Vercel instances.
+ * Stateless AES-256-GCM encrypted media & playback vault bound strictly to
+ * session ID, resource kind, optional episode key, playback grant ID, and expiry.
  */
 export const vault = {
-  seal(sid, kind, data, ttlMs = 30 * 60 * 1000) {
+  seal(sid, kind, data, ttlMs = 30 * 60 * 1000, { ep = "", gid = "" } = {}) {
     return sealEnvelope({
       s: sid,
       k: kind,
+      ep: ep || "",
+      g: gid || "",
       d: data,
       e: Date.now() + ttlMs,
     });
@@ -345,10 +552,12 @@ export const vault = {
     if (existing && existing.exp > Date.now()) {
       return `/img/${existing.id}`;
     }
-    const exp = Date.now() + 2 * 60 * 60 * 1000;
+    const exp = Date.now() + IMG_TOKEN_TTL_MS;
     const id = sealEnvelope({
       s: sid,
       k: "img",
+      ep: "",
+      g: "",
       d: { url: rawUrl },
       e: exp,
     });
@@ -360,13 +569,31 @@ export const vault = {
     return `/img/${id}`;
   },
 
-  open(id, sid, expectedKind) {
+  open(id, sid, expectedKind, { expectedEp = "", expectedGid = "", allowExpired = false } = {}) {
     if (!id || !sid) return null;
     const entry = openEnvelope(String(id));
     if (!entry || typeof entry.s !== "string") return null;
-    if (!Number.isFinite(entry.e) || entry.e <= Date.now()) return null;
     if (entry.s !== sid) return null;
     if (expectedKind && entry.k !== expectedKind) return null;
+    if (expectedEp && entry.ep !== expectedEp) return null;
+    if (expectedGid && entry.g !== expectedGid) return null;
+    if (!allowExpired && (!Number.isFinite(entry.e) || entry.e <= Date.now())) return null;
     return entry.d ?? null;
+  },
+
+  openWithMeta(id, sid, allowedKinds = null, { allowExpired = false } = {}) {
+    if (!id || !sid) return null;
+    const entry = openEnvelope(String(id));
+    if (!entry || typeof entry.s !== "string") return null;
+    if (entry.s !== sid) return null;
+    if (allowedKinds && !allowedKinds.includes(entry.k)) return null;
+    if (!allowExpired && (!Number.isFinite(entry.e) || entry.e <= Date.now())) return null;
+    return {
+      kind: entry.k,
+      ep: entry.ep || "",
+      gid: entry.g || "",
+      exp: entry.e,
+      data: entry.d ?? null,
+    };
   },
 };

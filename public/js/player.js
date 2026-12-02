@@ -1,4 +1,4 @@
-import { escHtml, formatTime, getPrefs, savePrefs } from "./api.js";
+import { apiPost, escHtml, formatTime, getPrefs, SAFE_IMG_PATH_RE, savePrefs } from "./api.js";
 
 const ICON_PLAY = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
 const ICON_PAUSE = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>`;
@@ -30,21 +30,102 @@ async function loadThumbnailCues(vttUrl) {
       const refLine = (lines[i + 1] || "").trim();
       if (!refLine) continue;
       const [imgUrl, hash] = refLine.split("#");
+      if (!SAFE_IMG_PATH_RE.test(imgUrl)) continue;
       const xywh = hash?.match(/xywh=(\d+),(\d+),(\d+),(\d+)/);
       cues.push({
         start: parseVttTime(sStr),
         end: parseVttTime(eStr),
         imgUrl,
-        x: xywh ? Number(xywh[1]) : 0,
-        y: xywh ? Number(xywh[2]) : 0,
-        w: xywh ? Number(xywh[3]) : 160,
-        h: xywh ? Number(xywh[4]) : 90,
+        x: xywh ? Math.min(4096, Number(xywh[1])) : 0,
+        y: xywh ? Math.min(4096, Number(xywh[2])) : 0,
+        w: xywh ? Math.min(1024, Number(xywh[3])) : 160,
+        h: xywh ? Math.min(1024, Number(xywh[4])) : 90,
       });
     }
     return cues;
   } catch {
     return [];
   }
+}
+
+function createRenewingLoader(player, BaseLoader) {
+  return class RenewingHlsLoader extends BaseLoader {
+    constructor(config) {
+      super(config);
+      this._anisoraAborted = false;
+    }
+
+    abort() {
+      this._anisoraAborted = true;
+      if (typeof super.abort === "function") {
+        super.abort();
+      }
+    }
+
+    async load(context, config, callbacks) {
+      this._anisoraAborted = false;
+      this.context = context;
+      this.callbacks = callbacks;
+      const runLoad = async () => {
+        try {
+          if (player.destroyed || this._anisoraAborted) return;
+          const u = new URL(context.url, location.origin);
+          if (u.origin === location.origin && (u.pathname.startsWith("/m/") || u.pathname.startsWith("/sg/"))) {
+            const ttl = u.pathname.startsWith("/m/") ? player.manifestTtlMs : player.tokenTtlMs;
+            const issuedAt = player.urlIssuedAt.get(u.pathname) ?? player.streamIssuedAt;
+            if (player.grantToken && Date.now() - issuedAt >= Math.max(30_000, ttl - 45_000)) {
+              const freshPath = await player.renewMediaPath(u.pathname);
+              if (this._anisoraAborted || player.destroyed) return;
+              context.url = new URL(freshPath, location.origin).href;
+            }
+          }
+        } catch {
+          // Proceed and let error handler retry or report
+        }
+
+        if (this._anisoraAborted || player.destroyed) return;
+
+        const wrappedCallbacks = {
+          ...callbacks,
+          onSuccess: (response, stats, ctx, networkDetails) => {
+            try {
+              const resPath = new URL(ctx.url, location.origin).pathname;
+              if (resPath.startsWith("/m/") && typeof response?.data === "string") {
+                const now = Date.now();
+                for (const line of response.data.split(/\r?\n/)) {
+                  const t = line.trim();
+                  if (t.startsWith("/m/") || t.startsWith("/sg/")) {
+                    if (player.urlIssuedAt.size > 1200) player.urlIssuedAt.clear();
+                    player.urlIssuedAt.set(t, now);
+                  }
+                }
+              }
+            } catch {}
+            callbacks.onSuccess(response, stats, ctx, networkDetails);
+          },
+          onError: async (response, ctx, networkDetails, stats) => {
+            const code = response?.code;
+            if ((code === 401 || code === 403) && !ctx._anisoraRetried && player.grantToken && !player.destroyed && !this._anisoraAborted) {
+              ctx._anisoraRetried = true;
+              try {
+                const oldPath = new URL(ctx.url, location.origin).pathname;
+                const freshPath = await player.renewMediaPath(oldPath);
+                if (this._anisoraAborted || player.destroyed) return;
+                ctx.url = new URL(freshPath, location.origin).href;
+                super.load(ctx, config, wrappedCallbacks);
+                return;
+              } catch {}
+            }
+            callbacks.onError(response, ctx, networkDetails, stats);
+          },
+        };
+
+        super.load(context, config, wrappedCallbacks);
+      };
+
+      runLoad();
+    }
+  };
 }
 
 export class AnimePlayer {
@@ -59,12 +140,44 @@ export class AnimePlayer {
     this.upNextTimer = null;
     this.hideControlsTimer = null;
     this.touchTimer = null;
+    this.keepAliveTimer = null;
     this.lastTapTime = 0;
     this.lastTapSide = "";
     this.destroyed = false;
+    this.grantToken = null;
+    this.tokenTtlMs = 180_000;
+    this.manifestTtlMs = 300_000;
+    this.streamIssuedAt = 0;
+    this.urlIssuedAt = new Map();
+    this.inflightRenews = new Map();
 
     this.renderShell();
     this.bindEvents();
+  }
+
+  async renewMediaPath(targetPath) {
+    if (!this.grantToken || this.destroyed) {
+      throw new Error("Playback session ended");
+    }
+    const existing = this.inflightRenews.get(targetPath);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const res = await apiPost("/api/playback/renew", {
+        grantToken: this.grantToken,
+        targetPath,
+      });
+      const freshPath = res?.freshPath || targetPath;
+      this.urlIssuedAt.set(freshPath, Date.now());
+      return freshPath;
+    })();
+
+    this.inflightRenews.set(targetPath, task);
+    try {
+      return await task;
+    } finally {
+      this.inflightRenews.delete(targetPath);
+    }
   }
 
   renderShell() {
@@ -329,7 +442,7 @@ export class AnimePlayer {
       this.el.thumbPreview.style.left = `${ratio * 100}%`;
 
       const cue = this.thumbCues.find((c) => hoverSec >= c.start && hoverSec <= c.end);
-      if (cue && String(cue.imgUrl).startsWith("/img/")) {
+      if (cue && SAFE_IMG_PATH_RE.test(String(cue.imgUrl || ""))) {
         this.el.thumbImg.style.display = "block";
         this.el.thumbImg.style.width = `${cue.w}px`;
         this.el.thumbImg.style.height = `${cue.h}px`;
@@ -561,8 +674,19 @@ export class AnimePlayer {
     this.el.subOverlay.innerHTML = lines.join("");
   }
 
-  async loadStream({ title, playlistUrl, tracks = [], thumbnailsVtt = null, skip = {}, resumeAt = 0 }) {
+  async loadStream({
+    title,
+    playlistUrl,
+    grantToken = null,
+    tokenTtlMs = 180_000,
+    manifestTtlMs = 300_000,
+    tracks = [],
+    thumbnailsVtt = null,
+    skip = {},
+    resumeAt = 0,
+  }) {
     this.cancelUpNext();
+    clearInterval(this.keepAliveTimer);
     this.el.errorBox.classList.add("hidden");
     this.el.title.textContent = title || "";
     this.el.spinner.classList.remove("hidden");
@@ -571,10 +695,23 @@ export class AnimePlayer {
     this.autoSkippedIntro = false;
     this.autoSkippedOutro = false;
     this.thumbCues = [];
+    this.grantToken = grantToken;
+    this.tokenTtlMs = tokenTtlMs || 180_000;
+    this.manifestTtlMs = manifestTtlMs || 300_000;
+    this.streamIssuedAt = Date.now();
+    this.urlIssuedAt.clear();
+    this.urlIssuedAt.set(playlistUrl, this.streamIssuedAt);
 
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;
+    }
+
+    if (this.grantToken) {
+      this.keepAliveTimer = setInterval(() => {
+        if (this.destroyed || !this.grantToken || this.video.paused) return;
+        apiPost("/api/playback/renew", { grantToken: this.grantToken }).catch(() => {});
+      }, 105_000);
     }
 
     for (const tr of [...this.video.querySelectorAll("track")]) tr.remove();
@@ -615,10 +752,13 @@ export class AnimePlayer {
     this.el.quality.innerHTML = `<option value="-1">Auto</option>`;
 
     if (window.Hls && window.Hls.isSupported()) {
+      const RenewingLoader = createRenewingLoader(this, window.Hls.DefaultConfig.loader);
       const hls = new window.Hls({
         enableWorker: true,
         lowLatencyMode: false,
         maxBufferLength: 35,
+        fLoader: RenewingLoader,
+        pLoader: RenewingLoader,
         xhrSetup: (xhr) => {
           xhr.withCredentials = true;
         },
@@ -669,6 +809,7 @@ export class AnimePlayer {
   destroy() {
     this.destroyed = true;
     clearInterval(this.upNextTimer);
+    clearInterval(this.keepAliveTimer);
     clearTimeout(this.hideControlsTimer);
     clearTimeout(this.touchTimer);
     window.removeEventListener("keydown", this.onKeyDown);

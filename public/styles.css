@@ -1748,3 +1748,55 @@ img { display: block; max-width: 100%; }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Turnstile verification overlay (shown only when Cloudflare requests interactive challenge) */
+.turnstile-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(7, 9, 13, 0.84);
+  backdrop-filter: blur(8px);
+}
+.turnstile-gate.hidden {
+  display: none;
+}
+.ts-gate-card {
+  width: min(380px, 100%);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 1.5rem 1.35rem;
+  text-align: center;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+.ts-gate-brand {
+  font-size: 1.15rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--text);
+  margin-bottom: 0.45rem;
+}
+.ts-gate-brand span {
+  color: var(--accent);
+}
+.ts-gate-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  margin: 0 0 0.35rem;
+}
+.ts-gate-desc {
+  font-size: 0.84rem;
+  color: var(--text-dim);
+  margin: 0 0 1rem;
+}
+.ts-widget-host {
+  min-height: 68px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 0.75rem;
+}

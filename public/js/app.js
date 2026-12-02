@@ -17,6 +17,7 @@ import {
   pushSearchHistory,
   removeHistory,
   removeSearchHistory,
+  SAFE_IMG_PATH_RE,
   savePrefs,
   toggleWatchlist,
   updateWatchlistStatus,
@@ -91,7 +92,7 @@ function applyDynamicStyles(root = appEl) {
   if (!root) return;
   root.querySelectorAll("[data-bg]").forEach((el) => {
     const bg = el.dataset.bg || "";
-    if (bg.startsWith("/img/") || bg.startsWith("data:image/svg+xml,")) {
+    if (SAFE_IMG_PATH_RE.test(bg) || bg === FALLBACK_POSTER) {
       el.style.backgroundImage = `url("${bg}")`;
     }
   });
@@ -1254,13 +1255,35 @@ async function renderWatch(slug, epParam, signal) {
         const resumeAt = getEpisodeProgress(slug, ep?.num);
 
         if (dlBtn && stream.downloadUrl) {
-          dlBtn.href = stream.downloadUrl;
+          const dlIssuedAt = Date.now();
+          let currentDlPath = stream.downloadUrl;
+          dlBtn.href = currentDlPath;
           dlBtn.classList.remove("hidden");
+          dlBtn.onclick = async (e) => {
+            if (Date.now() - dlIssuedAt < 120_000 || !stream.grantToken) return;
+            e.preventDefault();
+            try {
+              const r = await apiPost("/api/playback/renew", {
+                grantToken: stream.grantToken,
+                targetPath: currentDlPath,
+              });
+              if (r?.freshPath) {
+                currentDlPath = r.freshPath;
+                dlBtn.href = currentDlPath;
+                window.location.assign(currentDlPath);
+              }
+            } catch (err) {
+              showToast(err.message || "Download unavailable");
+            }
+          };
         }
 
         await activePlayer.loadStream({
           title: `${detail.title} — Episode ${ep?.num || ""}`,
           playlistUrl: stream.streamUrl,
+          grantToken: stream.grantToken,
+          tokenTtlMs: stream.tokenTtlMs,
+          manifestTtlMs: stream.manifestTtlMs,
           tracks: stream.tracks,
           thumbnailsVtt: stream.thumbsUrl,
           skip: stream.skip,

@@ -1,4 +1,14 @@
-export const INDEX_HTML = `<!DOCTYPE html>
+import { TURNSTILE_SITE_KEY } from "./config.js";
+
+function escAttr(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+const INDEX_TEMPLATE = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -6,7 +16,7 @@ export const INDEX_HTML = `<!DOCTYPE html>
   <title>AniSora — Cinema Streaming</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
+<body data-ts-sitekey="__ANISORA_TS_SITEKEY__">
   <!-- Branded Boot Splash -->
   <div id="boot-splash" class="boot-splash" aria-hidden="true">
     <div class="splash-inner">
@@ -195,10 +205,26 @@ export const INDEX_HTML = `<!DOCTYPE html>
     </button>
   </nav>
 
+  <div id="turnstile-gate" class="turnstile-gate hidden" role="dialog" aria-modal="true" aria-labelledby="ts-gate-title">
+    <div class="ts-gate-card">
+      <div class="ts-gate-brand">ANI<span>SORA</span></div>
+      <h2 id="ts-gate-title" class="ts-gate-title">Browser Verification</h2>
+      <p class="ts-gate-desc">Complete this quick check to unlock streaming and search.</p>
+      <div id="ts-widget-host" class="ts-widget-host"></div>
+      <button type="button" id="ts-retry-btn" class="btn btn-secondary btn-sm hidden">Retry Verification</button>
+    </div>
+  </div>
+
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/vendor/hls.min.js"></script>
+  <script src="/vendor/hls.min.js" integrity="sha384-kqf4ZKI5AM+fvZuyj7nbPDG0LXdRgqKLKIynahoa2IKnJg+AriNxVQ8TouE6iYau" crossorigin="anonymous"></script>
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>
 `;
+
+export function renderIndexHtml(siteKey = TURNSTILE_SITE_KEY) {
+  return INDEX_TEMPLATE.replace("__ANISORA_TS_SITEKEY__", escAttr(siteKey));
+}
+
+export const INDEX_HTML = renderIndexHtml();

@@ -1,0 +1,45 @@
+name: Security & Syntax Checks
+
+on:
+  push:
+    branches:
+      - "security/**"
+  pull_request:
+    branches:
+      - "main"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies cleanly
+        run: npm ci --ignore-scripts
+
+      - name: Syntax check server and client scripts
+        run: |
+          node --check api/index.js
+          node --check server.js
+          for f in src/*.js public/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Validate vercel.json
+        run: node -e "JSON.parse(require('fs').readFileSync('vercel.json', 'utf8'))"
+
+      - name: Run offline security test suite
+        run: npm test
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high

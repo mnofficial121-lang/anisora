@@ -11,7 +11,12 @@ if (fs.existsSync(ENV_PATH) && typeof process.loadEnvFile === "function") {
 
 export const IS_VERCEL =
   process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+export const VERCEL_ENV = String(process.env.VERCEL_ENV || "").toLowerCase();
+export const IS_PRODUCTION =
+  IS_VERCEL || process.env.NODE_ENV === "production";
+export const IS_TEST_ENV = process.env.NODE_ENV === "test";
 export const MISSING_ENV = [];
+export const INVALID_ENV = [];
 
 function requireEnv(name) {
   const val = process.env[name];
@@ -42,12 +47,153 @@ export const ALLOWED_EMBED_HOSTS = new Set(
     .filter(Boolean)
 );
 
-export const SESSION_SECRET = process.env.SESSION_SECRET || "";
-
 export const VRF_KEY = requireEnv("VRF_KEY");
 export const MEGAPLAY_AES_KEY = requireEnv("STREAM_AES_KEY");
 export const MEGAPLAY_AES_IV = requireEnv("STREAM_AES_IV");
 export const CDN_TOKEN_SECRET = requireEnv("CDN_TOKEN_SECRET");
+
+function requireIndependentSessionSecret() {
+  const val = String(process.env.SESSION_SECRET || "").trim();
+  const forbidden = new Set(
+    [VRF_KEY, MEGAPLAY_AES_KEY, MEGAPLAY_AES_IV, CDN_TOKEN_SECRET].filter(Boolean)
+  );
+  const looksPlaceholder = /^(replace_with|changeme|example|your[_-])/i.test(val);
+
+  if (!val) {
+    MISSING_ENV.push("SESSION_SECRET");
+    if (!IS_VERCEL) {
+      throw new Error(
+        "Missing required environment variable: SESSION_SECRET (set a dedicated random 32+ character secret)"
+      );
+    }
+    return "";
+  }
+  if (val.length < 32 || looksPlaceholder || forbidden.has(val)) {
+    INVALID_ENV.push("SESSION_SECRET");
+    if (!IS_VERCEL) {
+      throw new Error(
+        "Invalid environment variable: SESSION_SECRET (must be an independent non-placeholder secret of at least 32 characters)"
+      );
+    }
+    return "";
+  }
+  return val;
+}
+
+export const SESSION_SECRET = requireIndependentSessionSecret();
+
+// Cloudflare Turnstile dummy test keys explicitly forbidden on Vercel production
+const CLOUDFLARE_DUMMY_KEYS = new Set([
+  "1x00000000000000000000AA",
+  "2x00000000000000000000AB",
+  "3x00000000000000000000FF",
+  "1x0000000000000000000000000000000AA",
+  "2x0000000000000000000000000000000AA",
+  "3x0000000000000000000000000000000AA",
+]);
+
+function readTurnstileConfig() {
+  const siteKey = String(process.env.TURNSTILE_SITE_KEY || "").trim();
+  const secretKey = String(process.env.TURNSTILE_SECRET_KEY || "").trim();
+  const requireTurnstile =
+    IS_PRODUCTION || process.env.REQUIRE_TURNSTILE === "1";
+
+  if (requireTurnstile) {
+    if (!siteKey) MISSING_ENV.push("TURNSTILE_SITE_KEY");
+    if (!secretKey) MISSING_ENV.push("TURNSTILE_SECRET_KEY");
+    if (VERCEL_ENV === "production") {
+      if (CLOUDFLARE_DUMMY_KEYS.has(siteKey) || /^(replace_with|changeme)/i.test(siteKey)) {
+        INVALID_ENV.push("TURNSTILE_SITE_KEY");
+      }
+      if (CLOUDFLARE_DUMMY_KEYS.has(secretKey) || /^(replace_with|changeme)/i.test(secretKey)) {
+        INVALID_ENV.push("TURNSTILE_SECRET_KEY");
+      }
+    }
+    if (!IS_VERCEL && (!siteKey || !secretKey)) {
+      throw new Error(
+        "Missing required Turnstile configuration: TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY"
+      );
+    }
+  }
+  return { siteKey, secretKey };
+}
+
+const tsCfg = readTurnstileConfig();
+export const TURNSTILE_SITE_KEY = tsCfg.siteKey;
+export const TURNSTILE_SECRET_KEY = tsCfg.secretKey;
+
+function readUpstashConfig() {
+  const url = String(process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/+$/, "");
+  const token = String(process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  if (url && !token) INVALID_ENV.push("UPSTASH_REDIS_REST_TOKEN");
+  if (!url && token) INVALID_ENV.push("UPSTASH_REDIS_REST_URL");
+  if (url) {
+    try {
+      const u = new URL(url);
+      if (u.protocol !== "https:" && !(IS_TEST_ENV && u.hostname === "127.0.0.1")) {
+        INVALID_ENV.push("UPSTASH_REDIS_REST_URL");
+      }
+    } catch {
+      INVALID_ENV.push("UPSTASH_REDIS_REST_URL");
+    }
+  }
+  return { url, token };
+}
+
+const redisCfg = readUpstashConfig();
+export const UPSTASH_REDIS_REST_URL = redisCfg.url;
+export const UPSTASH_REDIS_REST_TOKEN = redisCfg.token;
+export const REDIS_FAIL_MODE =
+  String(process.env.REDIS_FAIL_MODE || "degraded").toLowerCase() === "closed"
+    ? "closed"
+    : "degraded";
+
+function buildAllowedAppHosts() {
+  const raw = String(process.env.ALLOWED_APP_HOSTS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const hosts = new Set(raw);
+
+  if (IS_VERCEL && hosts.size === 0) {
+    if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+      hosts.add(String(process.env.VERCEL_PROJECT_PRODUCTION_URL).toLowerCase());
+    }
+    if (VERCEL_ENV === "preview" && process.env.VERCEL_URL) {
+      hosts.add(String(process.env.VERCEL_URL).toLowerCase());
+    }
+    if (VERCEL_ENV === "preview" && process.env.VERCEL_BRANCH_URL) {
+      hosts.add(String(process.env.VERCEL_BRANCH_URL).toLowerCase());
+    }
+  }
+  if (!IS_PRODUCTION) {
+    const port = String(process.env.PORT || "3456");
+    hosts.add("127.0.0.1");
+    hosts.add("localhost");
+    hosts.add(`127.0.0.1:${port}`);
+    hosts.add(`localhost:${port}`);
+    hosts.add("127.0.0.1:3457");
+    hosts.add("localhost:3457");
+  }
+  return hosts;
+}
+
+export const ALLOWED_APP_HOSTS = buildAllowedAppHosts();
+export const CANONICAL_APP_ORIGIN = String(process.env.CANONICAL_APP_ORIGIN || "").trim();
+
+function positiveInt(envVal, fallback) {
+  const n = Number.parseInt(String(envVal || ""), 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export const CONCURRENT_STREAM_LIMIT = positiveInt(process.env.CONCURRENT_STREAM_LIMIT, 2);
+export const BANDWIDTH_QUOTA_BYTES = positiveInt(process.env.BANDWIDTH_QUOTA_MB, 4096) * 1024 * 1024;
+export const SCRAPE_TITLES_LIMIT = positiveInt(process.env.SCRAPE_TITLES_LIMIT, 25);
+export const ABUSE_FAIL_LIMIT = positiveInt(process.env.ABUSE_FAIL_LIMIT, 15);
+export const TEMP_BLOCK_SECONDS = positiveInt(process.env.TEMP_BLOCK_SECONDS, 600);
+export const EMERGENCY_BLOCK_MEDIA = process.env.EMERGENCY_BLOCK_MEDIA === "1";
+export const EMERGENCY_DISABLE_DOWNLOADS = process.env.EMERGENCY_DISABLE_DOWNLOADS === "1";
+export const EMERGENCY_CHALLENGE_ALL = process.env.EMERGENCY_CHALLENGE_ALL === "1";
 
 export const GENRES = [
   { name: "Action", value: "1", slug: "action" },

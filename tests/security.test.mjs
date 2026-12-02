@@ -1,0 +1,867 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+// Offline test configuration (non-secret test placeholders)
+process.env.NODE_ENV = "test";
+process.env.ANISORA_NO_LISTEN = "1";
+process.env.REQUIRE_TURNSTILE = "1";
+process.env.TURNSTILE_SITE_KEY = "1x00000000000000000000AA";
+process.env.TURNSTILE_SECRET_KEY = "test_turnstile_secret_placeholder";
+process.env.UPSTASH_REDIS_REST_URL = "https://mock-redis.example.test";
+process.env.UPSTASH_REDIS_REST_TOKEN = "mock_redis_token_placeholder";
+process.env.ALLOWED_APP_HOSTS = "127.0.0.1,localhost,app.example.test";
+process.env.PRIMARY_SITE ||= "https://catalog.example.test";
+process.env.MIRROR_SITES ||= "https://catalog.example.test";
+process.env.ALLOWED_EMBED_HOSTS ||= "embed.example.test";
+process.env.VRF_KEY ||= "test_vrf_key_placeholder";
+process.env.STREAM_AES_KEY ||= "0123456789abcdef";
+process.env.STREAM_AES_IV ||= "fedcba9876543210";
+process.env.CDN_TOKEN_SECRET ||= "test_cdn_secret_placeholder_12345";
+process.env.SESSION_SECRET ||= crypto.createHash("sha256").update("anisora-stage2-unit-seed").digest("hex");
+
+const { default: app } = await import(`file:///${ROOT.replace(/\\/g, "/")}/server.js`);
+const { INDEX_HTML } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/html.js`);
+const {
+  assertSafeHttpsTarget,
+  isPrivateIp,
+  readBodyLimited,
+  safeFetch,
+  setDnsLookupForTest,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/net.js`);
+const {
+  API_TIMESTAMP_WINDOW_MS,
+  SEGMENT_TOKEN_TTL_MS,
+  MANIFEST_TOKEN_TTL_MS,
+  vault,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/security.js`);
+const { rewriteThumbsVtt, validateImagePayload, validateSegmentPayload } = await import(
+  `file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`
+);
+const {
+  clearSecurityEventsForTest,
+  getRecentSecurityEvents,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/monitor.js`);
+const {
+  flushBandwidthToRedis,
+  getRedisModeStatus,
+  registerConcurrentStream,
+  resetRedisStateForTest,
+  setRedisTransportForTest,
+  trackMediaBandwidthLocally,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/redis.js`);
+const { setTurnstileVerifierForTest } = await import(
+  `file:///${ROOT.replace(/\\/g, "/")}/src/turnstile.js`
+);
+const { parseQuickSearch } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/parsers.js`);
+const { escHtml, FALLBACK_POSTER, SAFE_IMG_PATH_RE, safeLocalPoster } = await import(
+  `file:///${ROOT.replace(/\\/g, "/")}/public/js/api.js`
+);
+
+/**
+ * In-memory shared mock Redis implementing exact Lua & REST commands used by Stage 2
+ * so multi-instance replay, distributed quotas, concurrency ZSETs, and outages can
+ * be tested deterministically offline.
+ */
+function createSharedMockRedis() {
+  const kv = new Map(); // key -> { val, expAt }
+  const sets = new Map(); // key -> { members: Set, expAt }
+  const zsets = new Map(); // key -> { members: Map(member -> score), expAt }
+  let commandCount = 0;
+
+  const isAlive = (rec) => !rec || rec.expAt === null || rec.expAt > Date.now();
+  const getKv = (k) => {
+    const r = kv.get(k);
+    if (!r) return null;
+    if (!isAlive(r)) {
+      kv.delete(k);
+      return null;
+    }
+    return r;
+  };
+
+  return {
+    getStats: () => ({ commandCount, kvSize: kv.size }),
+    resetCount: () => {
+      commandCount = 0;
+    },
+    exec(cmd) {
+      commandCount += 1;
+      const op = String(cmd[0]).toUpperCase();
+
+      if (op === "GET") {
+        const r = getKv(cmd[1]);
+        return r ? r.val : null;
+      }
+      if (op === "SET") {
+        const [, key, val, ...rest] = cmd;
+        let exSec = null;
+        let nx = false;
+        for (let i = 0; i < rest.length; i++) {
+          const fl = String(rest[i]).toUpperCase();
+          if (fl === "EX") exSec = Number(rest[++i]);
+          if (fl === "NX") nx = true;
+        }
+        if (nx && getKv(key)) return null;
+        kv.set(key, { val: String(val), expAt: exSec ? Date.now() + exSec * 1000 : null });
+        return "OK";
+      }
+      if (op === "INCR") {
+        const r = getKv(cmd[1]);
+        const next = (r ? Number(r.val) : 0) + 1;
+        kv.set(cmd[1], { val: String(next), expAt: r ? r.expAt : null });
+        return next;
+      }
+      if (op === "INCRBY") {
+        const r = getKv(cmd[1]);
+        const next = (r ? Number(r.val) : 0) + Number(cmd[2]);
+        kv.set(cmd[1], { val: String(next), expAt: r ? r.expAt : null });
+        return next;
+      }
+      if (op === "EXPIRE") {
+        const target = getKv(cmd[1]) || sets.get(cmd[1]) || zsets.get(cmd[1]);
+        if (!target) return 0;
+        const nx = String(cmd[3] || "").toUpperCase() === "NX";
+        if (nx && target.expAt !== null) return 0;
+        target.expAt = Date.now() + Number(cmd[2]) * 1000;
+        return 1;
+      }
+      if (op === "ZREMRANGEBYSCORE") {
+        const [, key, minStr, maxStr] = cmd;
+        const z = zsets.get(key);
+        if (!z || !isAlive(z)) return 0;
+        const min = minStr === "-inf" ? -Infinity : Number(minStr);
+        const max = Number(maxStr);
+        let removed = 0;
+        for (const [m, sc] of z.members) {
+          if (sc >= min && sc <= max) {
+            z.members.delete(m);
+            removed++;
+          }
+        }
+        return removed;
+      }
+      if (op === "ZADD") {
+        const [, key, scoreStr, member] = cmd;
+        let z = zsets.get(key);
+        if (!z || !isAlive(z)) {
+          z = { members: new Map(), expAt: null };
+          zsets.set(key, z);
+        }
+        z.members.set(member, Number(scoreStr));
+        return 1;
+      }
+      if (op === "ZCARD") {
+        const z = zsets.get(cmd[1]);
+        return z && isAlive(z) ? z.members.size : 0;
+      }
+      if (op === "ZREM") {
+        const z = zsets.get(cmd[1]);
+        return z && z.members.delete(cmd[2]) ? 1 : 0;
+      }
+      if (op === "EVAL") {
+        const numKeys = Number(cmd[2]);
+        const keys = cmd.slice(3, 3 + numKeys);
+        const args = cmd.slice(3 + numKeys);
+        const [banKey, rlKey, nonceKey, crawlKey] = keys;
+        const rlMax = Number(args[0]);
+        const rlWin = Number(args[1]);
+        const checkNonce = Number(args[2]);
+        const nonceTtl = Number(args[3]);
+        const titleSlug = args[4];
+        const crawlMax = Number(args[5]);
+        const crawlWin = Number(args[6]);
+        const banSec = Number(args[7]);
+
+        const ban = getKv(banKey);
+        if (ban) {
+          const ttl = Math.max(1, Math.ceil(((ban.expAt || Date.now()) - Date.now()) / 1000));
+          return [0, "BANNED", ttl];
+        }
+        const curRl = getKv(rlKey);
+        const nextRl = (curRl ? Number(curRl.val) : 0) + 1;
+        kv.set(rlKey, {
+          val: String(nextRl),
+          expAt: curRl ? curRl.expAt : Date.now() + rlWin * 1000,
+        });
+        if (nextRl > rlMax) {
+          const ttl = Math.max(1, Math.ceil(((kv.get(rlKey).expAt || Date.now()) - Date.now()) / 1000));
+          return [0, "RATE_LIMIT", ttl];
+        }
+        if (checkNonce === 1) {
+          if (getKv(nonceKey)) return [0, "REPLAY", 0];
+          kv.set(nonceKey, { val: "1", expAt: Date.now() + nonceTtl * 1000 });
+        }
+        if (titleSlug) {
+          let cs = sets.get(crawlKey);
+          if (!cs || !isAlive(cs)) {
+            cs = { members: new Set(), expAt: Date.now() + crawlWin * 1000 };
+            sets.set(crawlKey, cs);
+          }
+          cs.members.add(titleSlug);
+          if (cs.members.size > crawlMax) {
+            kv.set(banKey, { val: "crawl", expAt: Date.now() + banSec * 1000 });
+            return [0, "SCRAPE_BLOCK", banSec];
+          }
+        }
+        const em = getKv("anisora:emergency");
+        return [1, "OK", nextRl, em ? em.val : ""];
+      }
+      return null;
+    },
+  };
+}
+
+let srvA;
+let srvB;
+let BASE_A = "";
+let BASE_B = "";
+const UA = "AniSoraStage2Suite/1.0";
+let mockRedis;
+
+test.before(async () => {
+  srvA = http.createServer(app);
+  srvB = http.createServer(app);
+  await Promise.all([
+    new Promise((r) => srvA.listen(0, "127.0.0.1", r)),
+    new Promise((r) => srvB.listen(0, "127.0.0.1", r)),
+  ]);
+  BASE_A = `http://127.0.0.1:${srvA.address().port}`;
+  BASE_B = `http://127.0.0.1:${srvB.address().port}`;
+});
+
+test.after(() => {
+  srvA?.closeAllConnections?.();
+  srvB?.closeAllConnections?.();
+  srvA?.close();
+  srvB?.close();
+});
+
+test.beforeEach(() => {
+  resetRedisStateForTest();
+  clearSecurityEventsForTest();
+  mockRedis = createSharedMockRedis();
+  setRedisTransportForTest((cmd) => ({ result: mockRedis.exec(cmd) }));
+  setTurnstileVerifierForTest(async ({ response }) => {
+    if (String(response).startsWith("valid-")) {
+      return { success: true, hostname: "127.0.0.1", action: "session_init" };
+    }
+    if (String(response).startsWith("wrong-host-")) {
+      return { success: true, hostname: "evil.example", action: "session_init" };
+    }
+    if (String(response).startsWith("wrong-action-")) {
+      return { success: true, hostname: "127.0.0.1", action: "other_action" };
+    }
+    return { success: false, "error-codes": ["invalid-input-response"] };
+  });
+  setDnsLookupForTest(null);
+});
+
+async function createVerifiedSession(baseUrl = BASE_A, tsToken = null, ua = UA) {
+  const token = tsToken || `valid-${crypto.randomBytes(8).toString("hex")}`;
+  const res = await fetch(`${baseUrl}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": ua },
+    body: JSON.stringify({ turnstileToken: token }),
+  });
+  const body = await res.json();
+  const cookie = (res.headers.getSetCookie?.()?.[0] || "").split(";")[0];
+  return { res, body, cookie, csrfToken: body.csrfToken };
+}
+
+function authHeaders({ cookie, csrfToken, ts = Date.now(), nonce = null, ua = UA, json = false }) {
+  return {
+    Cookie: cookie,
+    "User-Agent": ua,
+    "X-Session-Csrf": csrfToken,
+    "X-Req-Ts": String(ts),
+    "X-Req-Id": nonce || crypto.randomBytes(12).toString("base64url"),
+    ...(json ? { "Content-Type": "application/json" } : {}),
+  };
+}
+
+test("Config rejects missing/reused SESSION_SECRET, missing Turnstile in prod, and dummy keys in Vercel prod", () => {
+  const baseEnv = {
+    PATH: process.env.PATH,
+    PRIMARY_SITE: "https://catalog.example.test",
+    VRF_KEY: "vrf_shared",
+    STREAM_AES_KEY: "0123456789abcdef",
+    STREAM_AES_IV: "fedcba9876543210",
+    CDN_TOKEN_SECRET: "cdn_secret_1234567890",
+  };
+
+  for (const badSecret of ["", "short", "replace_with_64_char_random_hex_secret", "cdn_secret_1234567890"]) {
+    const res = spawnSync(
+      process.execPath,
+      ["-e", `import('./src/config.js').catch(e=>{console.error(e.message);process.exit(2)})`],
+      { cwd: ROOT, env: { ...baseEnv, SESSION_SECRET: badSecret }, encoding: "utf8" }
+    );
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /SESSION_SECRET/);
+  }
+
+  // Vercel production rejects Turnstile dummy sitekey/secret
+  const vRes = spawnSync(
+    process.execPath,
+    [
+      "-e",
+      `import('./src/config.js').then(m=>console.log(JSON.stringify({missing:m.MISSING_ENV,invalid:m.INVALID_ENV})))`,
+    ],
+    {
+      cwd: ROOT,
+      env: {
+        ...baseEnv,
+        VERCEL: "1",
+        VERCEL_ENV: "production",
+        SESSION_SECRET: "a".repeat(64),
+        TURNSTILE_SITE_KEY: "1x00000000000000000000AA",
+        TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA",
+      },
+      encoding: "utf8",
+    }
+  );
+  assert.equal(vRes.status, 0);
+  const parsed = JSON.parse(vRes.stdout.trim());
+  assert.ok(parsed.invalid.includes("TURNSTILE_SITE_KEY"));
+  assert.ok(parsed.invalid.includes("TURNSTILE_SECRET_KEY"));
+});
+
+test("Turnstile enforcement: blocks bad/missing/reused tokens, wrong hostname/action, and issues short scoped sessions (no HMAC secret)", async () => {
+  // Missing token
+  const missingRes = await fetch(`${BASE_A}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": UA },
+    body: JSON.stringify({}),
+  });
+  assert.equal(missingRes.status, 400);
+  assert.equal(missingRes.headers.get("set-cookie"), null);
+
+  // Wrong hostname
+  const wrongHost = await createVerifiedSession(BASE_A, "wrong-host-123456789");
+  assert.equal(wrongHost.res.status, 403);
+  assert.equal(wrongHost.cookie, "");
+
+  // Wrong action
+  const wrongAction = await createVerifiedSession(BASE_A, "wrong-action-123456789");
+  assert.equal(wrongAction.res.status, 403);
+
+  // Valid token works ONCE cleanly
+  const reusableToken = "valid-one-time-token-987654";
+  const good = await createVerifiedSession(BASE_A, reusableToken);
+  assert.equal(good.res.status, 200);
+  assert.equal(good.body.token, undefined, "Must NOT expose long-lived HMAC signing key");
+  assert.equal(good.body.verified, true);
+  assert.ok(good.body.ttlMs <= 15 * 60 * 1000);
+  assert.deepEqual(good.body.scopes, ["catalog:read", "playback:resolve", "media:play", "media:download"]);
+  assert.match(good.cookie, /^__as_sid=/);
+
+  // Exact same Turnstile token replayed to Instance B MUST fail
+  const replayTs = await createVerifiedSession(BASE_B, reusableToken);
+  assert.equal(replayTs.res.status, 403);
+  assert.match(replayTs.body.error, /already used/i);
+});
+
+test("Unauthorized API consumption & session renewal behavior", async () => {
+  // GET / does NOT grant privileged __as_sid cookie before Turnstile
+  const rDoc = await fetch(`${BASE_A}/`, { headers: { "User-Agent": UA } });
+  const docHtml = await rDoc.text();
+  assert.equal(rDoc.status, 200);
+  assert.equal(rDoc.headers.get("set-cookie"), null, "GET / must NOT grant session cookie before Turnstile");
+  assert.ok(docHtml.includes("https://challenges.cloudflare.com") === false && docHtml.includes('data-ts-sitekey="1x00000000000000000000AA"'));
+  assert.match(rDoc.headers.get("content-security-policy") || "", /frame-src https:\/\/challenges\.cloudflare\.com/);
+
+  // Spoofed Origin/Referer alone fails 401
+  const spoofMeta = await fetch(`${BASE_A}/api/meta`, {
+    headers: { Origin: BASE_A, Referer: `${BASE_A}/`, "User-Agent": UA },
+  });
+  assert.equal(spoofMeta.status, 401);
+
+  const sess = await createVerifiedSession(BASE_A);
+  const metaOk = await fetch(`${BASE_A}/api/meta`, { headers: authHeaders(sess) });
+  assert.equal(metaOk.status, 200);
+
+  // Silent session renewal returns fresh CSRF + cookie
+  const renewRes = await fetch(`${BASE_A}/api/session/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sess, json: true }),
+    body: "{}",
+  });
+  assert.equal(renewRes.status, 200);
+  const renewJson = await renewRes.json();
+  assert.notEqual(renewJson.csrfToken, sess.csrfToken);
+  assert.ok((renewRes.headers.getSetCookie?.()?.[0] || "").startsWith("__as_sid="));
+});
+
+test("Cross-instance Upstash atomic nonce replay & distributed rate limits across Instance A and Instance B", async () => {
+  assert.equal(API_TIMESTAMP_WINDOW_MS, 15_000);
+  const sess = await createVerifiedSession(BASE_A);
+  const sharedNonce = "shared-nonce-across-pods-123";
+  const hdrs = authHeaders({ ...sess, nonce: sharedNonce });
+
+  // First call hits Instance A -> succeeds
+  const r1 = await fetch(`${BASE_A}/api/meta`, { headers: hdrs });
+  assert.equal(r1.status, 200);
+
+  // Replay exact same nonce & headers against DIFFERENT Instance B -> blocked 403!
+  const r2 = await fetch(`${BASE_B}/api/meta`, { headers: hdrs });
+  assert.equal(r2.status, 403);
+  assert.deepEqual(await r2.json(), { error: "Replay rejected" });
+
+  // Distributed rate limit on /api/catalog/search (max 45/min): split across Instance A (25) + Instance B (20) -> 46th hits 429 + Retry-After
+  for (let i = 0; i < 25; i++) {
+    const r = await fetch(`${BASE_A}/api/catalog/search`, { headers: authHeaders(sess) });
+    assert.equal(r.status, 200);
+  }
+  for (let i = 0; i < 20; i++) {
+    const r = await fetch(`${BASE_B}/api/catalog/search`, { headers: authHeaders(sess) });
+    assert.equal(r.status, 200);
+  }
+  const blocked46 = await fetch(`${BASE_B}/api/catalog/search`, { headers: authHeaders(sess) });
+  assert.equal(blocked46.status, 429);
+  assert.ok(Number(blocked46.headers.get("retry-after")) >= 1);
+});
+
+test("Cross-session media token rejection, expired token rejection & seamless playback renewal", async () => {
+  const sessA = await createVerifiedSession(BASE_A);
+  const sessB = await createVerifiedSession(BASE_A);
+
+  // Obtain sidA via /api/playback/renew with vault tokens sealed to sidA?
+  // Extract sidA indirectly using vault behavior verified in server session:
+  // First check unauthenticated /m, /sg, /v, /img, /d -> 403
+  for (const p of ["/m/fake.m3u8", "/sg/fake", "/v/fake.vtt", "/img/fake", "/d/fake"]) {
+    const r = await fetch(`${BASE_A}${p}`);
+    assert.equal(r.status, 403);
+  }
+
+  // Test vault session + episode + grant + kind + expiry bindings directly & over HTTP /api/playback/renew
+  const sidA = vault.open(
+    vault.seal("sid-test-A", "grant", { ok: true }, 60000, { ep: "ep-1", gid: "g1" }),
+    "sid-test-A",
+    "grant"
+  );
+  assert.ok(sidA.ok);
+  const segTok = vault.seal("sid-test-A", "seg", { url: "https://cdn.example.test/s.ts", ref: "https://embed.example.test/" }, 100, {
+    ep: "ep-1",
+    gid: "g1",
+  });
+  assert.equal(vault.open(segTok, "sid-test-B", "seg"), null); // Cross-session fails
+  assert.equal(vault.open(segTok, "sid-test-A", "m3u8"), null); // Wrong resource fails
+  assert.equal(vault.open(segTok, "sid-test-A", "seg", { expectedEp: "ep-2" }), null); // Cross-episode fails
+  assert.equal(vault.open(segTok, "sid-test-A", "seg", { expectedGid: "g2" }), null); // Cross-grant fails
+
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(vault.open(segTok, "sid-test-A", "seg"), null, "Expired token must fail normal open");
+  assert.ok(
+    vault.openWithMeta(segTok, "sid-test-A", ["seg"], { allowExpired: true }),
+    "Authentic expired token verified by AES-GCM tag for same-session/grant renewal"
+  );
+
+  // Verify timestamp expiry boundary +-15s
+  const expiredReq = await fetch(`${BASE_A}/api/meta`, {
+    headers: authHeaders({ ...sessA, ts: Date.now() - 16_000 }),
+  });
+  assert.equal(expiredReq.status, 403);
+
+  // Verify cross-session playback option token rejected cleanly
+  const badOpt = await fetch(`${BASE_A}/api/playback/options`, {
+    method: "POST",
+    headers: authHeaders({ ...sessB, json: true }),
+    body: JSON.stringify({ epToken: vault.seal("other-sid", "ep", { serverToken: "x", slug: "s" }, 60000) }),
+  });
+  assert.equal(badOpt.status, 403);
+});
+
+test("Concurrent stream caps, catalog crawl blocking, zero per-segment Redis calls, and quota/outage resilience", async () => {
+  mockRedis.resetCount();
+  trackMediaBandwidthLocally("198.51.100.50", 512 * 1024);
+  trackMediaBandwidthLocally("198.51.100.50", 512 * 1024);
+  assert.equal(mockRedis.getStats().commandCount, 0, "Individual segments under batch threshold must use 0 Redis calls");
+
+  // Concurrency cap (default 2 streams per IP)
+  const s1 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s1", gid: "g1" });
+  const s2 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s1", gid: "g2" });
+  const s3 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s2", gid: "g3" });
+  assert.equal(s1.allowed, true);
+  assert.equal(s2.allowed, true);
+  assert.equal(s3.allowed, false);
+  assert.equal(s3.reason, "CONCURRENCY");
+
+  // Quota exhaustion resilience (mock Upstash 429 error) -> opens circuit & falls back to degraded local enforcement
+  setRedisTransportForTest(() => ({ error: "ERR max daily request limit exceeded (429)" }));
+  const sess = await createVerifiedSession(BASE_A);
+  assert.equal(getRedisModeStatus(), "degraded-circuit-open");
+  const rAfterQuota = await fetch(`${BASE_A}/api/meta`, { headers: authHeaders(sess) });
+  assert.equal(rAfterQuota.status, 200);
+  const events = getRecentSecurityEvents();
+  assert.ok(events.some((e) => e.type === "redis_quota_exhausted"));
+  // Wait — ensure no raw Redis bearer tokens or env secrets appear in logged security events
+  const eventStr = JSON.stringify(events);
+  assert.equal(eventStr.includes("mock_redis_token_placeholder"), false);
+  assert.equal(eventStr.includes(process.env.SESSION_SECRET), false);
+});
+
+test("Catalog crawl detection blocks scraping burst & /api/playback/renew seamlessly renews scoped tokens", async () => {
+  const sess = await createVerifiedSession(BASE_A);
+
+  // Crawl 26 distinct /api/title/<slug> endpoints (default SCRAPE_TITLES_LIMIT = 25)
+  for (let i = 1; i <= 25; i++) {
+    const r = await fetch(`${BASE_A}/api/title/anime-title-${i}`, { headers: authHeaders(sess) });
+    // Upstream catalog.example.test fails resolve with 502 cleanly, while title crawl counter increments
+    assert.notEqual(r.status, 429);
+  }
+  const rBlocked = await fetch(`${BASE_A}/api/title/anime-title-26`, { headers: authHeaders(sess) });
+  assert.equal(rBlocked.status, 429);
+  assert.ok(Number(rBlocked.headers.get("retry-after")) >= 1);
+  assert.ok(getRecentSecurityEvents().some((e) => e.type === "scrape_threshold_exceeded"));
+
+  // Fresh IP / unblocked session verifies /api/playback/renew behavior
+  resetRedisStateForTest();
+  mockRedis = createSharedMockRedis();
+  setRedisTransportForTest((cmd) => ({ result: mockRedis.exec(cmd) }));
+  setTurnstileVerifierForTest(async () => ({ success: true, hostname: "127.0.0.1", action: "session_init" }));
+
+  // Test HTTP Host enforcement + cross-session renew rejection + clean same-session renew
+  const sessA = await createVerifiedSession(BASE_A);
+  const sessB = await createVerifiedSession(BASE_A);
+
+  // Verify HTTP Host header smuggling with raw http.request (fetch overwrites Host header)
+  const rawHostCheck = (hdrs, reqPath = "/api/meta") =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: srvA.address().port,
+          path: reqPath,
+          method: "GET",
+          headers: hdrs,
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  assert.equal(await rawHostCheck({ Host: "unlisted-preview.vercel.app" }), 403);
+  assert.equal(await rawHostCheck({ Host: "evil-alias.skyeverse.in" }, "/"), 403);
+  assert.equal(await rawHostCheck({ Host: "127.0.0.1", "X-Forwarded-Host": "evil.example" }, "/"), 403);
+
+  // Cleanly reject malformed/wrong-session renew attempts
+  const rRenewBad = await fetch(`${BASE_A}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sessA, json: true }),
+    body: JSON.stringify({ grantToken: "tampered", targetPath: "/sg/tampered" }),
+  });
+  assert.equal(rRenewBad.status, 403);
+  assert.equal(sessB.res.status, 200);
+});
+
+test("SSRF & DNS rebinding protection: blocks private IPs, ports, creds, mixed DNS & invokes lookup ONLY once per hop", async () => {
+  for (const ip of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "100.64.0.1",
+    "169.254.169.254",
+    "198.18.0.1",
+    "198.51.100.1",
+    "203.0.113.1",
+    "::1",
+    "::ffff:7f00:1",
+    "fc00::1",
+    "2001:0000::1", // Teredo
+    "2002:7f00:0001::1", // 6to4 -> 127.0.0.1
+  ]) {
+    assert.equal(isPrivateIp(ip), true, `Expected private/blocked IP: ${ip}`);
+  }
+
+  await assert.rejects(() => assertSafeHttpsTarget("http://example.com/"));
+  await assert.rejects(() => assertSafeHttpsTarget("https://user:pass@example.com/"));
+  await assert.rejects(() => assertSafeHttpsTarget("https://example.com:8443/"));
+  await assert.rejects(() => assertSafeHttpsTarget("https://169.254.169.254/latest/meta-data/"));
+  const literalSafe = await assertSafeHttpsTarget("https://93.184.216.34/test");
+  assert.equal(literalSafe.origin, "https://93.184.216.34");
+  assert.equal(literalSafe.url.origin, "https://93.184.216.34");
+
+  // Mixed DNS response containing 1 public + 1 private IP MUST be rejected
+  setDnsLookupForTest(async () => [
+    { address: "93.184.216.34", family: 4 },
+    { address: "127.0.0.1", family: 4 },
+  ]);
+  await assert.rejects(() => assertSafeHttpsTarget("https://rebinding.example.test/"));
+
+  // DNS rebinding TOCTOU: lookup resolves public IP once, second lookup flips to 127.0.0.1
+  // safeFetch pins the pre-validated IP into https.request and NEVER invokes dnsLookup a second time!
+  let lookupCalls = 0;
+  setDnsLookupForTest(async () => {
+    lookupCalls++;
+    if (lookupCalls === 1) return [{ address: "127.0.0.1", family: 4 }]; // rejected immediately
+    return [{ address: "93.184.216.34", family: 4 }];
+  });
+  await assert.rejects(() => safeFetch("https://rebind-flip.example.test/"));
+  assert.equal(lookupCalls, 1);
+
+  const bigSrv = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end("B".repeat(64 * 1024));
+  });
+  await new Promise((r) => bigSrv.listen(0, "127.0.0.1", r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${bigSrv.address().port}/`);
+    await assert.rejects(() => readBodyLimited(r, 8 * 1024), /size limit/i);
+  } finally {
+    bigSrv.closeAllConnections?.();
+    bigSrv.close();
+  }
+});
+
+test("Stage 1 media validation, Express JSON errors, 405 Allow, unknown file 404, and SRI remain intact", async () => {
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+  const svgDoc = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>');
+  const htmlDoc = Buffer.from("<!doctype html><html><body>x</body></html>");
+  const tsSeg = Buffer.alloc(376);
+  tsSeg[0] = 0x47;
+  tsSeg[188] = 0x47;
+
+  assert.equal(validateImagePayload(pngMagic, "image/png"), "image/png");
+  assert.equal(validateImagePayload(svgDoc, "image/svg+xml"), null);
+  assert.equal(validateImagePayload(pngMagic, "image/jpeg"), null);
+  assert.equal(validateSegmentPayload(tsSeg, "text/html"), "video/mp2t");
+  assert.equal(validateSegmentPayload(htmlDoc, "video/mp2t"), null);
+
+  assert.equal(safeLocalPoster("/img/Valid_Tok-1"), "/img/Valid_Tok-1");
+  assert.equal(safeLocalPoster('/img/bad")'), FALLBACK_POSTER);
+  assert.equal(escHtml('<x on="1">&').includes("<"), false);
+  assert.equal(parseQuickSearch(`<div class="scaff items"><a class="item" href="/watch/a-1"><div class="name">T<i>1</i></div></a></div>`)[0].title, "T1");
+
+  const sess = await createVerifiedSession(BASE_A);
+
+  // Oversized 413 JSON & bad JSON 400
+  const bigRes = await fetch(`${BASE_A}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": UA },
+    body: JSON.stringify({ pad: "a".repeat(20000) }),
+  });
+  assert.equal(bigRes.status, 413);
+  assert.deepEqual(await bigRes.json(), { error: "Payload too large" });
+
+  // 405 Allow on wrong API methods
+  const delMeta = await fetch(`${BASE_A}/api/meta`, {
+    method: "DELETE",
+    headers: authHeaders(sess),
+  });
+  assert.equal(delMeta.status, 405);
+  assert.equal(delMeta.headers.get("allow"), "GET, HEAD");
+
+  // Unknown files return 404 without session cookies; /favicon.ico returns 204
+  for (const probe of ["/.env", "/package.json", "/vendor/hls.min.js.map", "/robots.txt"]) {
+    const r = await fetch(`${BASE_A}${probe}`);
+    assert.equal(r.status, 404);
+    assert.equal(r.headers.get("set-cookie"), null);
+  }
+  const fav = await fetch(`${BASE_A}/favicon.ico`);
+  assert.equal(fav.status, 204);
+
+  // hls.min.js SRI hash matches INDEX_HTML
+  const hlsBuf = fs.readFileSync(path.join(ROOT, "public", "vendor", "hls.min.js"));
+  assert.equal(hlsBuf.includes("sourceMappingURL"), false);
+  const expectedSri = "sha384-" + crypto.createHash("sha384").update(hlsBuf).digest("base64");
+  const sriMatch = INDEX_HTML.match(/<script\s+src="\/vendor\/hls\.min\.js"\s+integrity="([^"]+)"\s+crossorigin="anonymous">/);
+  assert.equal(sriMatch?.[1], expectedSri);
+
+  // Verify VTT sanitizer keeps valid SAFE_IMG_PATH_RE URLs only
+  const outVtt = rewriteThumbsVtt("WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nsprite.jpg#xywh=0,0,160,90\nhttps://evil.example/x", "https://cdn.example.test/t.vtt", "sid123");
+  assert.equal(outVtt.includes("evil.example"), false);
+  const imgLine = outVtt.split("\n").find((l) => l.startsWith("/img/"));
+  assert.ok(SAFE_IMG_PATH_RE.test(imgLine.split("#")[0]));
+});
+
+function decodeSessionCookieSid(cookieHeader) {
+  const m = String(cookieHeader || "").match(/__as_sid=([^;]+)/);
+  if (!m) return null;
+  const key = crypto.createHash("sha256").update(process.env.SESSION_SECRET).digest();
+  let tok = m[1];
+  try {
+    tok = decodeURIComponent(tok);
+  } catch {}
+  const b64 = tok.replace(/-/g, "+").replace(/_/g, "/");
+  const raw = Buffer.from(b64 + (b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4))), "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+  decipher.setAuthTag(raw.subarray(12, 28));
+  const dec = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]);
+  return JSON.parse(zlib.inflateRawSync(dec).toString("utf8")).i;
+}
+
+test("Authentic HTTP playback/renew flow refreshes expired segments, blocks cross-grant/cross-session & enforces daily bandwidth quota", async () => {
+  const sessA = await createVerifiedSession(BASE_A);
+  const sessB = await createVerifiedSession(BASE_A);
+  const sidA = decodeSessionCookieSid(sessA.cookie);
+  const sidB = decodeSessionCookieSid(sessB.cookie);
+  assert.ok(sidA && sidB && sidA !== sidB);
+
+  const grantA = vault.seal(
+    sidA,
+    "grant",
+    { gid: "gid-a1", ep: "ep-a1", masterUrl: "https://cdn.example.test/master.m3u8", ref: "https://embed.example.test/" },
+    10 * 60 * 1000,
+    { ep: "ep-a1", gid: "gid-a1" }
+  );
+  const expiredSegA = vault.seal(
+    sidA,
+    "seg",
+    { url: "https://cdn.example.test/seg-001.ts", ref: "https://embed.example.test/" },
+    -2000, // already expired!
+    { ep: "ep-a1", gid: "gid-a1" }
+  );
+  // Direct fetch on expired segment returns 403
+  const expRes = await fetch(`${BASE_A}/sg/${expiredSegA}`, {
+    headers: { Cookie: sessA.cookie, "User-Agent": UA },
+  });
+  assert.equal(expRes.status, 403);
+
+  // Renew on Instance B (cross-instance) using valid grantToken + expired targetPath succeeds cleanly
+  const renewOk = await fetch(`${BASE_B}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sessA, json: true }),
+    body: JSON.stringify({ grantToken: grantA, targetPath: `/sg/${expiredSegA}` }),
+  });
+  assert.equal(renewOk.status, 200);
+  const renewData = await renewOk.json();
+  assert.ok(renewData.freshPath?.startsWith("/sg/") && renewData.freshPath !== `/sg/${expiredSegA}`);
+  assert.ok(renewData.streamUrl?.startsWith("/m/"));
+
+  // Fresh renewed segment belongs strictly to sessA + gid-a1 + ep-a1 and is rejected for sessB
+  const newSegId = renewData.freshPath.slice("/sg/".length);
+  assert.equal(vault.open(newSegId, sidA, "seg", { expectedEp: "ep-a1", expectedGid: "gid-a1" })?.url, "https://cdn.example.test/seg-001.ts");
+  assert.equal(vault.open(newSegId, sidB, "seg"), null);
+  const crossSessSeg = await fetch(`${BASE_A}${renewData.freshPath}`, {
+    headers: { Cookie: sessB.cookie, "User-Agent": UA },
+  });
+  assert.equal(crossSessSeg.status, 403);
+
+  // Cross-grant renewal mismatch (grant for gid-a1 trying to renew segment from gid-other) -> 403 Token mismatch
+  const otherSegA = vault.seal(
+    sidA,
+    "seg",
+    { url: "https://cdn.example.test/other.ts", ref: "https://embed.example.test/" },
+    60_000,
+    { ep: "ep-a1", gid: "gid-other" }
+  );
+  const crossGrantRes = await fetch(`${BASE_A}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sessA, json: true }),
+    body: JSON.stringify({ grantToken: grantA, targetPath: `/sg/${otherSegA}` }),
+  });
+  assert.equal(crossGrantRes.status, 403);
+  assert.deepEqual(await crossGrantRes.json(), { error: "Token mismatch" });
+
+  // Exceeding configurable daily bandwidth quota triggers 429 Retry-After: 3600 + monitor event
+  trackMediaBandwidthLocally("127.0.0.1", 5 * 1024 * 1024 * 1024);
+  const bwState = await flushBandwidthToRedis("127.0.0.1");
+  assert.equal(bwState.exceeded, true);
+  const quotaRenew = await fetch(`${BASE_A}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sessA, json: true }),
+    body: JSON.stringify({ grantToken: grantA }),
+  });
+  assert.equal(quotaRenew.status, 429);
+  assert.equal(quotaRenew.headers.get("retry-after"), "3600");
+  assert.ok(getRecentSecurityEvents().some((e) => e.type === "bandwidth_quota_exceeded"));
+});
+
+test("Repeated Turnstile abuse failures trigger cross-instance temporary ban (429) and Upstash quota errors trip graceful circuit breaker", async () => {
+  // 15 failed Turnstile attempts trigger distributed abuse block
+  for (let i = 0; i < 15; i++) {
+    const r = await fetch(`${BASE_A}/api/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA },
+      body: JSON.stringify({ turnstileToken: `bad-token-${i}` }),
+    });
+    assert.equal(r.status, 403);
+  }
+  assert.ok(getRecentSecurityEvents().some((e) => e.type === "temporary_abuse_block"));
+
+  // Next attempt even with a VALID Turnstile token on Instance B is blocked with 429 + Retry-After
+  const bannedRes = await fetch(`${BASE_B}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "User-Agent": UA },
+    body: JSON.stringify({ turnstileToken: "valid-after-abuse-ban" }),
+  });
+  assert.equal(bannedRes.status, 429);
+  assert.ok(Number(bannedRes.headers.get("retry-after")) > 0);
+
+  // Upstash daily quota error triggers degraded circuit breaker without throwing or crashing
+  resetRedisStateForTest();
+  setRedisTransportForTest(() => ({ error: "ERR max daily request limit exceeded" }));
+  const sess = await createVerifiedSession(BASE_A);
+  assert.equal(sess.res.status, 200);
+  assert.equal(getRedisModeStatus(), "degraded-circuit-open");
+});
+
+test("Emergency switches (blockMedia, disableDownloads) and REDIS_FAIL_MODE=closed enforce 503 cleanly", async () => {
+  const sess = await createVerifiedSession(BASE_A);
+  const sid = decodeSessionCookieSid(sess.cookie);
+  const segId = vault.seal(sid, "seg", { url: "https://cdn.example.test/s.ts" }, 60_000, { ep: "e1", gid: "g1" });
+  const dlId = vault.seal(sid, "dl", { masterUrl: "https://cdn.example.test/m.m3u8" }, 60_000, { ep: "e1", gid: "g1" });
+
+  // Enable disableDownloads via shared Redis emergency key, refreshed by an API gate check
+  mockRedis.exec(["SET", "anisora:emergency", JSON.stringify({ disableDownloads: true })]);
+  await fetch(`${BASE_A}/api/meta`, { headers: authHeaders(sess) });
+  const dlOff = await fetch(`${BASE_A}/d/${dlId}`, {
+    headers: { Cookie: sess.cookie, "User-Agent": UA },
+  });
+  assert.equal(dlOff.status, 503);
+
+  // Enable blockMedia via shared Redis emergency key -> /sg/ returns 503 while /api/meta stays healthy
+  mockRedis.exec(["SET", "anisora:emergency", JSON.stringify({ blockMedia: true, disableDownloads: true })]);
+  const metaOk = await fetch(`${BASE_A}/api/meta`, { headers: authHeaders(sess) });
+  assert.equal(metaOk.status, 200);
+  const mediaOff = await fetch(`${BASE_B}/sg/${segId}`, {
+    headers: { Cookie: sess.cookie, "User-Agent": UA },
+  });
+  assert.equal(mediaOff.status, 503);
+
+  // Spawn isolated subprocess with REDIS_FAIL_MODE=closed and broken Redis transport -> /api/session returns 503
+  const childScript = `
+    import http from "node:http";
+    const { setRedisTransportForTest } = await import("./src/redis.js");
+    const { setTurnstileVerifierForTest } = await import("./src/turnstile.js");
+    setRedisTransportForTest(() => { throw new Error("ECONNREFUSED"); });
+    setTurnstileVerifierForTest(async () => ({ success: true, hostname: "127.0.0.1", action: "session_init" }));
+    const { default: childApp } = await import("./server.js");
+    const srv = http.createServer(childApp);
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    const r = await fetch("http://127.0.0.1:" + port + "/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "FailClosedTest/1.0" },
+      body: JSON.stringify({ turnstileToken: "valid-closed" }),
+    });
+    console.log(JSON.stringify({ status: r.status }));
+    srv.closeAllConnections?.();
+    srv.close();
+  `;
+  const proc = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      REDIS_FAIL_MODE: "closed",
+      ANISORA_NO_LISTEN: "1",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(JSON.parse(proc.stdout.trim()).status, 503);
+});

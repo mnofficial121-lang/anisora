@@ -1,7 +1,18 @@
 import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
 import { signCdnUrl } from "./crypto.js";
+import { recordSecurityEvent } from "./monitor.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
-import { requireMediaAuth, vault } from "./security.js";
+import {
+  flushBandwidthToRedis,
+  recordAbuseFailure,
+  trackMediaBandwidthLocally,
+} from "./redis.js";
+import {
+  MANIFEST_TOKEN_TTL_MS,
+  requireMediaAuth,
+  SEGMENT_TOKEN_TTL_MS,
+  vault,
+} from "./security.js";
 
 const DEFAULT_IMAGE_REFERER = [...ALLOWED_EMBED_HOSTS][0]
   ? `https://${[...ALLOWED_EMBED_HOSTS][0]}/`
@@ -11,6 +22,176 @@ const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const MAX_VTT_BYTES = 2 * 1024 * 1024;
 const MAX_IMG_BYTES = 4 * 1024 * 1024;
 const MAX_SEGMENT_BYTES = 25 * 1024 * 1024;
+const MAX_DOWNLOAD_SEGMENTS = 1200;
+
+export const SAFE_IMG_PATH_RE = /^\/img\/[A-Za-z0-9_-]+$/;
+
+const ALLOWED_RASTER_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
+const ACTIVE_DOC_MIMES = new Set([
+  "image/svg+xml",
+  "text/html",
+  "application/xhtml+xml",
+  "application/xml",
+  "text/xml",
+  "application/javascript",
+  "text/javascript",
+  "application/ecmascript",
+]);
+
+const ALLOWED_SEGMENT_MIMES = new Set([
+  "video/mp2t",
+  "video/mp4",
+  "video/iso.segment",
+  "audio/mp4",
+  "audio/aac",
+  "audio/mpeg",
+  "application/mp4",
+  "application/octet-stream",
+]);
+
+export function normalizeDeclaredMime(raw) {
+  const clean = String(raw || "").split(";")[0].trim().toLowerCase();
+  if (clean === "image/jpg") return "image/jpeg";
+  if (clean === "binary/octet-stream") return "application/octet-stream";
+  return clean;
+}
+
+function startsWithTextSignature(buf, prefixes) {
+  if (!buf || buf.length === 0) return false;
+  const head = buf.subarray(0, 64).toString("utf8").trimStart().toLowerCase();
+  return prefixes.some((p) => head.startsWith(p));
+}
+
+export function detectRasterImageMime(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (startsWithTextSignature(buf, ["<svg", "<?xml", "<!doctype", "<html", "<script"])) {
+    return null;
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString("ascii");
+    if (hdr === "GIF87a" || hdr === "GIF89a") {
+      return "image/gif";
+    }
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("ascii");
+    if (brand === "avif" || brand === "avis") {
+      return "image/avif";
+    }
+  }
+  return null;
+}
+
+export function validateImagePayload(buf, rawDeclaredMime) {
+  const declared = normalizeDeclaredMime(rawDeclaredMime);
+  if (declared && !ALLOWED_RASTER_IMAGE_MIMES.has(declared)) {
+    return null;
+  }
+  const detected = detectRasterImageMime(buf);
+  if (!detected) return null;
+  if (declared && declared !== detected) {
+    return null;
+  }
+  return detected;
+}
+
+export function validateSegmentPayload(buf, rawDeclaredMime) {
+  if (!buf || buf.length === 0) return null;
+  if (startsWithTextSignature(buf, ["<svg", "<?xml", "<!doctype", "<html", "<script"])) {
+    return null;
+  }
+
+  // Genuine MPEG-TS transport stream (sync byte 0x47 at byte 0 and byte 188).
+  // Many anime HLS CDNs disguise .ts chunks behind decoy Content-Type headers
+  // (e.g. text/html, application/javascript, image/jpeg), so verify TS magic bytes
+  // and always emit strict Content-Type: video/mp2t instead of reflecting headers.
+  const isMpegTs =
+    buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47);
+  if (isMpegTs) {
+    return "video/mp2t";
+  }
+
+  // Genuine ISOBMFF / fMP4 / AAC / ADTS media segments
+  const boxTag = buf.length >= 12 ? buf.subarray(4, 8).toString("ascii") : "";
+  const isIsobmff = ["ftyp", "moof", "styp", "sidx", "mdat"].includes(boxTag);
+  if (isIsobmff) {
+    const declared = normalizeDeclaredMime(rawDeclaredMime);
+    return declared === "audio/mp4" ? "audio/mp4" : "video/mp4";
+  }
+
+  const declared = normalizeDeclaredMime(rawDeclaredMime);
+  if (ACTIVE_DOC_MIMES.has(declared)) {
+    return null;
+  }
+
+  // AES-128 / decryption key payloads referenced by #EXT-X-KEY URIs (16-64 raw bytes)
+  if (buf.length <= 64 && ALLOWED_SEGMENT_MIMES.has(declared || "application/octet-stream")) {
+    return "application/octet-stream";
+  }
+
+  if (ALLOWED_SEGMENT_MIMES.has(declared)) {
+    return declared;
+  }
+  return null;
+}
+
+export function rewriteThumbsVtt(text, baseVttUrl, sid) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((line) => {
+      const t = line.trim();
+      if (!t || t === "WEBVTT" || t.startsWith("NOTE") || t.includes("-->") || /^\d+$/.test(t)) {
+        return line;
+      }
+      const [imgPart, hashPart] = t.split("#");
+      if (!/\.(webp|jpe?g|png|gif|avif)(\?|$)/i.test(imgPart)) {
+        return "";
+      }
+      let abs;
+      try {
+        abs = new URL(imgPart, baseVttUrl).toString();
+      } catch {
+        return "";
+      }
+      const proxied = vault.sealImage(sid, abs);
+      if (!SAFE_IMG_PATH_RE.test(proxied)) return "";
+      const validXywh = hashPart && /^xywh=\d+,\d+,\d+,\d+$/.test(hashPart)
+        ? `#${hashPart}`
+        : "";
+      return `${proxied}${validXywh}`;
+    })
+    .join("\n");
+}
 
 const imgCache = new Map();
 const MAX_IMG_CACHE = 250;
@@ -20,7 +201,7 @@ const activeSessionDownloads = new Map();
 let activeGlobalDownloads = 0;
 const MAX_GLOBAL_DOWNLOADS = 4;
 
-function rewritePlaylistOpaque(text, basePlaylistUrl, referer, sid) {
+function rewritePlaylistOpaque(text, basePlaylistUrl, referer, sid, bindOpts = {}) {
   const lines = text.split(/\r?\n/);
   return lines
     .map((line) => {
@@ -31,20 +212,20 @@ function rewritePlaylistOpaque(text, basePlaylistUrl, referer, sid) {
         return line.replace(/URI="([^"]+)"/g, (_, rawUri) => {
           const abs = new URL(rawUri, basePlaylistUrl).toString();
           if (/\.m3u8(\?|$)/i.test(abs)) {
-            const id = vault.seal(sid, "m3u8", { url: abs, ref: referer });
+            const id = vault.seal(sid, "m3u8", { url: abs, ref: referer }, MANIFEST_TOKEN_TTL_MS, bindOpts);
             return `URI="/m/${id}.m3u8"`;
           }
-          const id = vault.seal(sid, "seg", { url: abs, ref: referer });
+          const id = vault.seal(sid, "seg", { url: abs, ref: referer }, SEGMENT_TOKEN_TTL_MS, bindOpts);
           return `URI="/sg/${id}"`;
         });
       }
 
       const abs = new URL(trimmed, basePlaylistUrl).toString();
       if (/\.m3u8(\?|$)/i.test(abs)) {
-        const id = vault.seal(sid, "m3u8", { url: abs, ref: referer });
+        const id = vault.seal(sid, "m3u8", { url: abs, ref: referer }, MANIFEST_TOKEN_TTL_MS, bindOpts);
         return `/m/${id}.m3u8`;
       }
-      const id = vault.seal(sid, "seg", { url: abs, ref: referer });
+      const id = vault.seal(sid, "seg", { url: abs, ref: referer }, SEGMENT_TOKEN_TTL_MS, bindOpts);
       return `/sg/${id}`;
     })
     .join("\n");
@@ -67,11 +248,29 @@ async function fetchCdnResponse(targetUrl, referer, timeoutMs = 20000) {
   return res;
 }
 
+export function parseMediaPathToken(rawPath) {
+  const s = String(rawPath || "").split("?")[0].trim();
+  let m;
+  if ((m = s.match(/^\/m\/([A-Za-z0-9_-]+)\.m3u8$/))) return { kind: "m3u8", id: m[1] };
+  if ((m = s.match(/^\/sg\/([A-Za-z0-9_-]+)$/))) return { kind: "seg", id: m[1] };
+  if ((m = s.match(/^\/v\/([A-Za-z0-9_-]+)\.vtt$/))) return { kind: "vtt", id: m[1] };
+  if ((m = s.match(/^\/d\/([A-Za-z0-9_-]+)$/))) return { kind: "dl", id: m[1] };
+  return null;
+}
+
 export function registerVaultMediaRoutes(app) {
-  app.get("/m/:id.m3u8", requireMediaAuth, async (req, res) => {
+  const playAuth = requireMediaAuth("media:play");
+  const dlAuth = requireMediaAuth("media:download");
+
+  app.get("/m/:id.m3u8", playAuth, async (req, res) => {
     try {
-      const entry = vault.open(req.params.id, req.session.id, "m3u8");
-      if (!entry) return res.status(403).send("Unavailable");
+      const meta = vault.openWithMeta(req.params.id, req.session.id, ["m3u8"]);
+      const entry = meta?.data;
+      if (!entry) {
+        recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "m3u8" });
+        await recordAbuseFailure(req.clientIp, "bad_m3u8_token", req.session.id);
+        return res.status(403).send("Unavailable");
+      }
       await assertSafeHttpsTarget(entry.url);
 
       const upstreamRes = await fetchCdnResponse(entry.url, entry.ref, 15000);
@@ -81,7 +280,10 @@ export function registerVaultMediaRoutes(app) {
       }
 
       const text = (await readBodyLimited(upstreamRes, MAX_PLAYLIST_BYTES)).toString("utf8");
-      const rewritten = rewritePlaylistOpaque(text, entry.url, entry.ref, req.session.id);
+      const rewritten = rewritePlaylistOpaque(text, entry.url, entry.ref, req.session.id, {
+        ep: meta.ep,
+        gid: meta.gid,
+      });
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
       return res.send(rewritten);
@@ -90,10 +292,15 @@ export function registerVaultMediaRoutes(app) {
     }
   });
 
-  app.get("/sg/:id", requireMediaAuth, async (req, res) => {
+  app.get("/sg/:id", playAuth, async (req, res) => {
     try {
-      const entry = vault.open(req.params.id, req.session.id, "seg");
-      if (!entry) return res.status(403).send("Unavailable");
+      const meta = vault.openWithMeta(req.params.id, req.session.id, ["seg"]);
+      const entry = meta?.data;
+      if (!entry) {
+        recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "seg" });
+        await recordAbuseFailure(req.clientIp, "bad_seg_token", req.session.id);
+        return res.status(403).send("Unavailable");
+      }
       await assertSafeHttpsTarget(entry.url);
 
       const upstreamRes = await fetchCdnResponse(entry.url, entry.ref, 20000);
@@ -103,24 +310,28 @@ export function registerVaultMediaRoutes(app) {
       }
 
       const buf = await readBodyLimited(upstreamRes, MAX_SEGMENT_BYTES);
-      const isMpegTs = buf.length > 0 && buf[0] === 0x47;
-      res.setHeader(
-        "Content-Type",
-        isMpegTs
-          ? "video/mp2t"
-          : upstreamRes.headers.get("content-type") || "application/octet-stream"
-      );
-      res.setHeader("Cache-Control", "private, max-age=300");
+      const outMime = validateSegmentPayload(buf, upstreamRes.headers.get("content-type"));
+      if (!outMime) {
+        return res.status(403).send("Invalid segment type");
+      }
+      trackMediaBandwidthLocally(req.clientIp, buf.length);
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      res.setHeader("Content-Type", outMime);
+      res.setHeader("Cache-Control", "private, max-age=180");
       return res.send(buf);
     } catch {
       return res.status(502).send("Segment error");
     }
   });
 
-  app.get("/v/:id.vtt", requireMediaAuth, async (req, res) => {
+  app.get("/v/:id.vtt", playAuth, async (req, res) => {
     try {
-      const entry = vault.open(req.params.id, req.session.id, "vtt");
-      if (!entry) return res.status(403).send("Unavailable");
+      const meta = vault.openWithMeta(req.params.id, req.session.id, ["vtt"]);
+      const entry = meta?.data;
+      if (!entry) {
+        await recordAbuseFailure(req.clientIp, "bad_vtt_token", req.session.id);
+        return res.status(403).send("Unavailable");
+      }
       await assertSafeHttpsTarget(entry.url);
 
       const upstreamRes = await fetchCdnResponse(entry.url, entry.ref, 15000);
@@ -129,40 +340,30 @@ export function registerVaultMediaRoutes(app) {
         return res.status(502).send("Subtitle error");
       }
 
+      const vttMime = normalizeDeclaredMime(upstreamRes.headers.get("content-type"));
+      if (ACTIVE_DOC_MIMES.has(vttMime)) {
+        await upstreamRes.body?.cancel().catch(() => {});
+        return res.status(403).send("Invalid subtitle type");
+      }
+
       const buf = await readBodyLimited(upstreamRes, MAX_VTT_BYTES);
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      res.setHeader("Content-Type", "text/vtt; charset=utf-8");
+      res.setHeader("Cache-Control", "private, max-age=600");
+
       if (entry.isThumbs) {
         const text = buf.toString("utf8");
-        const rewritten = text
-          .split(/\r?\n/)
-          .map((line) => {
-            const t = line.trim();
-            if (!t || t === "WEBVTT" || t.startsWith("NOTE") || t.includes("-->")) {
-              return line;
-            }
-            const [imgPart, hashPart] = t.split("#");
-            if (!/\.(webp|jpe?g|png)(\?|$)/i.test(imgPart)) return line;
-            const abs = new URL(imgPart, entry.url).toString();
-            const proxied = vault.sealImage(req.session.id, abs);
-            const validXywh = hashPart && /^xywh=\d+,\d+,\d+,\d+$/.test(hashPart)
-              ? `#${hashPart}`
-              : "";
-            return `${proxied}${validXywh}`;
-          })
-          .join("\n");
-        res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-        res.setHeader("Cache-Control", "private, max-age=600");
+        const rewritten = rewriteThumbsVtt(text, entry.url, req.session.id);
         return res.send(rewritten);
       }
 
-      res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-      res.setHeader("Cache-Control", "private, max-age=600");
       return res.send(buf);
     } catch {
       return res.status(502).send("Subtitle error");
     }
   });
 
-  app.get("/img/:id", requireMediaAuth, async (req, res) => {
+  app.get("/img/:id", playAuth, async (req, res) => {
     try {
       const entry = vault.open(req.params.id, req.session.id, "img");
       if (!entry) return res.status(404).end();
@@ -170,6 +371,7 @@ export function registerVaultMediaRoutes(app) {
 
       const cached = imgCache.get(entry.url);
       if (cached && cached.exp > Date.now()) {
+        res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
         res.setHeader("Content-Type", cached.contentType);
         res.setHeader("Cache-Control", "private, max-age=3600");
         return res.send(cached.buf);
@@ -200,13 +402,18 @@ export function registerVaultMediaRoutes(app) {
         return res.status(404).end();
       }
 
-      const contentType = upstreamRes.headers.get("content-type") || "image/jpeg";
-      if (!contentType.startsWith("image/")) {
+      const declaredMime = normalizeDeclaredMime(upstreamRes.headers.get("content-type"));
+      if (declaredMime && !ALLOWED_RASTER_IMAGE_MIMES.has(declaredMime)) {
         await upstreamRes.body?.cancel().catch(() => {});
         return res.status(403).end();
       }
 
       const buf = await readBodyLimited(upstreamRes, MAX_IMG_BYTES);
+      const verifiedMime = validateImagePayload(buf, declaredMime);
+      if (!verifiedMime) {
+        return res.status(403).end();
+      }
+
       if (buf.length < 2 * 1024 * 1024) {
         if (imgCache.size >= MAX_IMG_CACHE) {
           const oldest = imgCache.keys().next().value;
@@ -214,12 +421,13 @@ export function registerVaultMediaRoutes(app) {
         }
         imgCache.set(entry.url, {
           buf,
-          contentType,
+          contentType: verifiedMime,
           exp: Date.now() + 60 * 60 * 1000,
         });
       }
 
-      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      res.setHeader("Content-Type", verifiedMime);
       res.setHeader("Cache-Control", "private, max-age=3600");
       return res.send(buf);
     } catch {
@@ -227,10 +435,17 @@ export function registerVaultMediaRoutes(app) {
     }
   });
 
-  app.get("/d/:id", requireMediaAuth, async (req, res) => {
+  app.get("/d/:id", dlAuth, async (req, res) => {
     const sid = req.session.id;
+    const bwState = await flushBandwidthToRedis(req.clientIp);
+    if (bwState.exceeded) {
+      res.setHeader("Retry-After", "3600");
+      return res.status(429).send("Daily bandwidth quota reached");
+    }
+
     const sessionActive = activeSessionDownloads.get(sid) || 0;
     if (sessionActive >= 1 || activeGlobalDownloads >= MAX_GLOBAL_DOWNLOADS) {
+      res.setHeader("Retry-After", "15");
       return res.status(429).send("Concurrent download limit reached");
     }
 
@@ -239,7 +454,10 @@ export function registerVaultMediaRoutes(app) {
 
     try {
       const entry = vault.open(req.params.id, sid, "dl");
-      if (!entry) return res.status(403).send("Download unavailable");
+      if (!entry) {
+        await recordAbuseFailure(req.clientIp, "bad_dl_token", sid);
+        return res.status(403).send("Download unavailable");
+      }
       await assertSafeHttpsTarget(entry.masterUrl);
 
       const masterRes = await fetchCdnResponse(entry.masterUrl, entry.ref, 15000);
@@ -277,6 +495,7 @@ export function registerVaultMediaRoutes(app) {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter((l) => l && !l.startsWith("#"))
+        .slice(0, MAX_DOWNLOAD_SEGMENTS)
         .map((l) => new URL(l, variantUrl).toString());
 
       if (!segUrls.length) return res.status(502).send("No segments available");
@@ -305,10 +524,12 @@ export function registerVaultMediaRoutes(app) {
           continue;
         }
         const chunk = await readBodyLimited(segRes, MAX_SEGMENT_BYTES);
+        trackMediaBandwidthLocally(req.clientIp, chunk.length);
         if (!res.write(chunk)) {
           await new Promise((resolve) => res.once("drain", resolve));
         }
       }
+      await flushBandwidthToRedis(req.clientIp).catch(() => {});
       res.end();
     } catch {
       if (!res.headersSent) {
@@ -323,4 +544,13 @@ export function registerVaultMediaRoutes(app) {
       else activeSessionDownloads.set(sid, cur);
     }
   });
+
+  app.all(
+    ["/m/:id.m3u8", "/sg/:id", "/v/:id.vtt", "/img/:id", "/d/:id"],
+    playAuth,
+    (_req, res) => {
+      res.setHeader("Allow", "GET, HEAD");
+      return res.status(405).send("Method not allowed");
+    }
+  );
 }
