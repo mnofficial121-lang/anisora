@@ -11,11 +11,9 @@ export const INDEX_HTML = `<!DOCTYPE html>
   <div id="boot-splash" class="boot-splash" aria-hidden="true">
     <div class="splash-inner">
       <div class="splash-mark">
-        <svg viewBox="0 0 44 44" width="52" height="52" fill="none">
-          <rect x="3" y="3" width="38" height="38" rx="11" fill="#131722" stroke="#ff6b2b" stroke-width="2" />
-          <path d="M17.5 14.5L30 22L17.5 29.5V14.5Z" fill="#ff6b2b" />
-          <circle cx="33" cy="11" r="2.2" fill="#f5b942" />
-        </svg>
+        <div class="splash-face-reel">
+          <img class="splash-face-img" src="/assets/faces/face-1.png" alt="" decoding="async" />
+        </div>
       </div>
       <div class="splash-wordmark">ANI<span>SORA</span></div>
       <div class="splash-sub">Curated Anime Cinema</div>
@@ -29,11 +27,7 @@ export const INDEX_HTML = `<!DOCTYPE html>
     <!-- Desktop Left Cinema Rail -->
     <aside class="side-rail" aria-label="Primary navigation">
       <a href="/" class="rail-brand" data-link title="AniSora Home">
-        <span class="brand-prism">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
-            <polygon points="7 5 19 12 7 19 7 5" fill="currentColor"></polygon>
-          </svg>
-        </span>
+        <span class="brand-monogram">A<span>S</span></span>
       </a>
 
       <nav class="rail-nav" id="nav-links" aria-label="Main menu">

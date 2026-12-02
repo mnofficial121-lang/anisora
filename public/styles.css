@@ -80,6 +80,21 @@ img { display: block; max-width: 100%; }
 .splash-mark {
   animation: splashFloat 1.5s ease-in-out infinite alternate;
 }
+.splash-face-reel {
+  width: 88px;
+  height: 88px;
+  overflow: hidden;
+  background: transparent;
+  border: 0;
+  -webkit-mask-image: radial-gradient(ellipse 68% 68% at 50% 48%, #000 50%, rgba(0, 0, 0, 0.4) 76%, transparent 100%);
+  mask-image: radial-gradient(ellipse 68% 68% at 50% 48%, #000 50%, rgba(0, 0, 0, 0.4) 76%, transparent 100%);
+}
+.splash-face-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center center;
+}
 @keyframes splashFloat {
   from { transform: translateY(2px) scale(0.97); opacity: 0.88; }
   to { transform: translateY(-2px) scale(1); opacity: 1; }
@@ -135,20 +150,26 @@ img { display: block; max-width: 100%; }
   gap: 1.5rem;
 }
 
-.brand-prism {
-  width: 40px;
-  height: 40px;
+.brand-monogram {
+  width: 42px;
+  height: 42px;
   border-radius: 12px;
   display: grid;
-  place-items: center;
-  background: linear-gradient(135deg, var(--accent), #ff4929);
-  color: #fff;
-  box-shadow: 0 8px 20px rgba(255, 107, 43, 0.28);
+  grid-auto-flow: column;
+  place-content: center;
+  font-family: var(--font-display);
+  font-weight: 900;
+  font-size: 1.05rem;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  transition: border-color 0.16s, background 0.16s;
 }
-.brand-prism.sm {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
+.brand-monogram span { color: var(--accent); }
+.rail-brand:hover .brand-monogram {
+  border-color: rgba(255, 107, 43, 0.45);
+  background: var(--accent-soft);
 }
 
 .rail-nav {
