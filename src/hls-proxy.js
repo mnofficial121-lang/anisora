@@ -198,6 +198,7 @@ export function rewriteThumbsVtt(text, baseVttUrl, sid) {
 
 const imgCache = new Map();
 const MAX_IMG_CACHE = 60;
+const imgRefererHosts = new Set(); // Poster hosts that require DEFAULT_IMAGE_REFERER
 const imgRateBuckets = new Map(); // ip -> { count, resetAt }
 
 function allowImageRequest(ip) {
@@ -404,14 +405,14 @@ export function registerVaultMediaRoutes(app) {
       }
 
       let upstreamRes;
+      let imgHost = "";
       try {
-        if (!DEFAULT_IMAGE_REFERER) throw new Error("Direct fetch");
+        imgHost = new URL(entry.url).hostname.toLowerCase();
+      } catch {}
+
+      if (DEFAULT_IMAGE_REFERER && imgRefererHosts.has(imgHost)) {
         upstreamRes = await fetchCdnResponse(entry.url, DEFAULT_IMAGE_REFERER, 12000);
-        if (!upstreamRes.ok) {
-          await upstreamRes.body?.cancel().catch(() => {});
-          throw new Error("Retry direct");
-        }
-      } catch {
+      } else {
         const direct = await safeFetch(
           entry.url,
           {
@@ -421,6 +422,15 @@ export function registerVaultMediaRoutes(app) {
           { maxRedirectHops: 1 }
         );
         upstreamRes = direct.res;
+        if (!upstreamRes.ok && DEFAULT_IMAGE_REFERER && (upstreamRes.status === 401 || upstreamRes.status === 403)) {
+          await upstreamRes.body?.cancel().catch(() => {});
+          if (imgRefererHosts.size >= 100) {
+            const first = imgRefererHosts.values().next().value;
+            if (first) imgRefererHosts.delete(first);
+          }
+          if (imgHost) imgRefererHosts.add(imgHost);
+          upstreamRes = await fetchCdnResponse(entry.url, DEFAULT_IMAGE_REFERER, 12000);
+        }
       }
 
       if (!upstreamRes.ok) {

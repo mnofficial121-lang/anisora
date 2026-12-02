@@ -42,6 +42,10 @@ function loadTurnstileScript() {
   return turnstileScriptPromise;
 }
 
+if (typeof document !== "undefined" && document.body?.dataset?.tsSitekey) {
+  loadTurnstileScript().catch(() => {});
+}
+
 async function acquireTurnstileToken() {
   const siteKey = document.body?.dataset?.tsSitekey || "";
   if (!siteKey) {

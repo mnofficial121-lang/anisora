@@ -8,6 +8,7 @@ class CookieJar {
   constructor() {
     this.cookies = new Map();
     this.warmed = false;
+    this.warmPromise = null;
   }
 
   ingest(response) {
@@ -63,22 +64,30 @@ export class UpstreamClient {
   async ensureWarm(origin = this.baseUrl) {
     const jar = this.getJar(origin);
     if (jar.warmed) return;
-    const { res } = await safeFetch(
-      `${origin}/home`,
-      {
-        headers: {
-          "User-Agent": DEFAULT_USER_AGENT,
-          Accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9",
-        },
-        signal: AbortSignal.timeout(10000),
-      },
-      { allowedHosts: this.allowedCatalogHosts, maxRedirectHops: 0 }
-    );
-    jar.ingest(res);
-    jar.warmed = true;
-    await res.body?.cancel().catch(() => {});
+    if (jar.warmPromise) return jar.warmPromise;
+    jar.warmPromise = (async () => {
+      try {
+        const { res } = await safeFetch(
+          `${origin}/home`,
+          {
+            headers: {
+              "User-Agent": DEFAULT_USER_AGENT,
+              Accept:
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
+            },
+            signal: AbortSignal.timeout(10000),
+          },
+          { allowedHosts: this.allowedCatalogHosts, maxRedirectHops: 0 }
+        );
+        jar.ingest(res);
+        jar.warmed = true;
+        await res.body?.cancel().catch(() => {});
+      } finally {
+        jar.warmPromise = null;
+      }
+    })();
+    return jar.warmPromise;
   }
 
   async fetchPageOnce(path, origin) {

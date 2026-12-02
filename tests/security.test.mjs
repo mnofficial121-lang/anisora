@@ -400,7 +400,8 @@ test("Unauthorized API consumption & session renewal behavior", async () => {
   const docHtml = await rDoc.text();
   assert.equal(rDoc.status, 200);
   assert.equal(rDoc.headers.get("set-cookie"), null, "GET / must NOT grant session cookie before Turnstile");
-  assert.ok(docHtml.includes("https://challenges.cloudflare.com") === false && docHtml.includes('data-ts-sitekey="1x00000000000000000000AA"'));
+  assert.ok(!/<script[^>]+challenges\.cloudflare\.com/i.test(docHtml) && docHtml.includes('data-ts-sitekey="1x00000000000000000000AA"'));
+  assert.match(docHtml, /<link\s+rel="preconnect"\s+href="https:\/\/challenges\.cloudflare\.com"/);
   assert.match(rDoc.headers.get("content-security-policy") || "", /frame-src https:\/\/challenges\.cloudflare\.com/);
 
   // Spoofed Origin/Referer alone fails 401

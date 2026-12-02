@@ -14,7 +14,12 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AniSora — Cinema Streaming</title>
+  <link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin />
+  <link rel="dns-prefetch" href="https://challenges.cloudflare.com" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="modulepreload" href="/js/app.js" />
+  <link rel="modulepreload" href="/js/api.js" />
+  <link rel="modulepreload" href="/js/player.js" />
 </head>
 <body data-ts-sitekey="__ANISORA_TS_SITEKEY__">
   <!-- Branded Boot Splash -->

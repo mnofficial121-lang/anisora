@@ -39,6 +39,24 @@ const brandFaceB = document.getElementById("brand-face-b");
 const brandFaceLabel = document.getElementById("brand-face-label");
 
 let appMeta = { genres: [], filters: {} };
+let appMetaPromise = null;
+
+function ensureAppMeta() {
+  if (appMeta.genres?.length && appMeta.filters?.sorts?.length) {
+    return Promise.resolve(appMeta);
+  }
+  if (appMetaPromise) return appMetaPromise;
+  appMetaPromise = apiGet("/api/meta")
+    .then((m) => {
+      if (m && typeof m === "object") appMeta = m;
+      return appMeta;
+    })
+    .catch(() => appMeta)
+    .finally(() => {
+      appMetaPromise = null;
+    });
+  return appMetaPromise;
+}
 let activePlayer = null;
 let heroTimer = null;
 let faceTimer = null;
@@ -355,6 +373,7 @@ async function renderHome(signal) {
       </div>
     `;
 
+    await ensureAppMeta();
     const moodGenres = (appMeta.genres || []).slice(0, 12);
 
     appEl.innerHTML = `
@@ -530,6 +549,7 @@ async function renderBrowse(searchParams, signal) {
 
   if (keyword) pushSearchHistory(keyword);
 
+  await ensureAppMeta();
   const azChars = ["all", "0-9", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""), "other"];
   const years = Array.from({ length: 2026 - 1985 + 1 }, (_, i) => String(2026 - i));
 
@@ -1648,17 +1668,16 @@ document.getElementById("btn-random-mobile")?.addEventListener("click", jumpRand
 window.addEventListener("popstate", route);
 
 (async function init() {
-  setSplashProgress(30);
+  setSplashProgress(35);
   updateWatchlistBadge();
+  startHeaderFaceReel();
   try {
     await initSession();
-    setSplashProgress(60);
-    appMeta = await apiGet("/api/meta");
-    setSplashProgress(82);
+    setSplashProgress(80);
+    ensureAppMeta();
   } catch {
     // Route attempts recovery
   }
-  await route();
   dismissSplash();
-  startHeaderFaceReel();
+  await route();
 })();
