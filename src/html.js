@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+export const INDEX_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -207,3 +207,4 @@
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>
+`;

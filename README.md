@@ -21,7 +21,7 @@ Hardened anime streaming web application with a stateless Backend-for-Frontend (
 
 ## Deploying on Vercel
 
-This repository is configured with `api/index.js`, `vercel.json`, `views/index.html`, static CDN assets under `public/`, and stateless AES-256-GCM session cookies & media vault tokens so requests work seamlessly across Vercel Serverless instances without an external database.
+This repository is configured with `api/index.js`, `vercel.json`, `src/html.js`, static CDN assets under `public/`, and stateless AES-256-GCM session cookies & media vault tokens so requests work seamlessly across Vercel Serverless instances without an external database.
 
 1. Import this repository in **Vercel → Add New Project**.
 2. Keep **Framework Preset** as **Other** (zero custom build command needed).

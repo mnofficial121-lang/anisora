@@ -13,10 +13,12 @@ import { b64url } from "./crypto.js";
 const SESSION_COOKIE_NAME = "__as_sid";
 const MASTER_KEY = SESSION_SECRET
   ? crypto.createHash("sha256").update(SESSION_SECRET).digest()
-  : crypto
+  : VRF_KEY
+  ? crypto
       .createHmac("sha256", VRF_KEY)
       .update(`${MEGAPLAY_AES_KEY}:${MEGAPLAY_AES_IV}:${CDN_TOKEN_SECRET}:anisora-master`)
-      .digest();
+      .digest()
+  : crypto.randomBytes(32);
 
 const usedNonces = new Map();
 const sessionImageIndex = new Map(); // Per-instance memo: `${sid}\n${url}` -> opaqueId

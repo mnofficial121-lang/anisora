@@ -9,10 +9,18 @@ if (fs.existsSync(ENV_PATH) && typeof process.loadEnvFile === "function") {
   process.loadEnvFile(ENV_PATH);
 }
 
+export const IS_VERCEL =
+  process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+export const MISSING_ENV = [];
+
 function requireEnv(name) {
   const val = process.env[name];
   if (!val) {
-    throw new Error(`Missing required environment variable: ${name}`);
+    MISSING_ENV.push(name);
+    if (!IS_VERCEL) {
+      throw new Error(`Missing required environment variable: ${name}`);
+    }
+    return "";
   }
   return val;
 }
@@ -22,7 +30,7 @@ export const DEFAULT_USER_AGENT =
 
 export const PRIMARY_SITE = requireEnv("PRIMARY_SITE");
 
-export const MIRROR_SITES = String(process.env.MIRROR_SITES || PRIMARY_SITE)
+export const MIRROR_SITES = String(process.env.MIRROR_SITES || PRIMARY_SITE || "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
@@ -34,8 +42,6 @@ export const ALLOWED_EMBED_HOSTS = new Set(
     .filter(Boolean)
 );
 
-export const IS_VERCEL =
-  process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
 export const SESSION_SECRET = process.env.SESSION_SECRET || "";
 
 export const VRF_KEY = requireEnv("VRF_KEY");

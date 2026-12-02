@@ -1,8 +1,8 @@
 import express from "express";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { FILTER_OPTIONS, GENRES, IS_VERCEL } from "./src/config.js";
+import { FILTER_OPTIONS, GENRES, IS_VERCEL, MISSING_ENV } from "./src/config.js";
+import { INDEX_HTML } from "./src/html.js";
 import { computeVrf } from "./src/crypto.js";
 import { registerVaultMediaRoutes } from "./src/hls-proxy.js";
 import {
@@ -48,6 +48,16 @@ app.use(
     },
   })
 );
+
+if (MISSING_ENV.length > 0) {
+  app.use((_req, res) => {
+    res.status(503).json({
+      error: "Server configuration incomplete",
+      missingEnv: MISSING_ENV,
+      hint: "Add these Environment Variables in Vercel Project Settings and redeploy.",
+    });
+  });
+}
 
 const sessionLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
 const apiLimiter = createRateLimiter({ windowMs: 60_000, max: 140 });
@@ -543,17 +553,10 @@ app.use("/api/", (_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
 
-const INDEX_HTML_CANDIDATES = [
-  path.join(__dirname, "views", "index.html"),
-  path.join(process.cwd(), "views", "index.html"),
-];
-const INDEX_HTML_PATH =
-  INDEX_HTML_CANDIDATES.find((p) => fs.existsSync(p)) || INDEX_HTML_CANDIDATES[0];
-
 app.get("*", (req, res) => {
   ensureSessionCookie(req, res);
   res.setHeader("Cache-Control", "no-store");
-  res.sendFile(INDEX_HTML_PATH);
+  res.type("html").send(INDEX_HTML);
 });
 
 export default app;

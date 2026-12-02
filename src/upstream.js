@@ -34,14 +34,22 @@ class CookieJar {
 
 export class UpstreamClient {
   constructor(baseUrl = PRIMARY_SITE) {
-    this.baseUrl = new URL(baseUrl).origin;
+    this.baseUrl = baseUrl ? new URL(baseUrl).origin : "";
     this.jars = new Map();
-    this.failoverPool = [
-      this.baseUrl,
-      ...MIRROR_SITES.filter((s) => s !== this.baseUrl).slice(0, 5),
-    ];
+    this.failoverPool = this.baseUrl
+      ? [
+          this.baseUrl,
+          ...MIRROR_SITES.filter((s) => s && s !== this.baseUrl).slice(0, 5),
+        ]
+      : [];
     this.allowedCatalogHosts = new Set(
-      MIRROR_SITES.map((s) => new URL(s).hostname.toLowerCase())
+      MIRROR_SITES.map((s) => {
+        try {
+          return new URL(s).hostname.toLowerCase();
+        } catch {
+          return "";
+        }
+      }).filter(Boolean)
     );
   }
 
