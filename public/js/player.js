@@ -125,7 +125,7 @@ export class AnimePlayer {
               <option value="2">2x</option>
             </select>
             <button class="ctrl-btn" data-role="theater" title="Theater Mode (T)" aria-label="Theater Mode">${ICON_THEATER}</button>
-            <button class="ctrl-btn" data-role="fullscreen" title="Fullscreen (F)" aria-label="Fullscreen">${ICON_FULLSCREEN}</button>
+            <button class="ctrl-btn" data-role="fullscreen" title="Fullscreen / Rotate Landscape (F)" aria-label="Fullscreen and Rotate Landscape">${ICON_FULLSCREEN}</button>
           </div>
         </div>
       </div>
@@ -399,6 +399,17 @@ export class AnimePlayer {
       }
     };
     window.addEventListener("keydown", this.onKeyDown);
+
+    this.onFsChange = () => {
+      const activeFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      if (!activeFs) {
+        try {
+          screen.orientation?.unlock?.();
+        } catch {}
+      }
+    };
+    document.addEventListener("fullscreenchange", this.onFsChange);
+    document.addEventListener("webkitfullscreenchange", this.onFsChange);
   }
 
   updateMuteLabel() {
@@ -420,11 +431,32 @@ export class AnimePlayer {
     this.video.currentTime = Math.max(0, Math.min(this.video.duration, this.video.currentTime + delta));
   }
 
-  toggleFullscreen() {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      this.stage.requestFullscreen?.().catch(() => {});
+  async toggleFullscreen() {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl) {
+      try {
+        screen.orientation?.unlock?.();
+      } catch {}
+      if (document.exitFullscreen) {
+        await document.exitFullscreen().catch(() => {});
+      } else if (document.webkitExitFullscreen) {
+        document.webkitExitFullscreen();
+      }
+      return;
+    }
+
+    if (this.stage.requestFullscreen) {
+      await this.stage.requestFullscreen().catch(() => {});
+    } else if (this.stage.webkitRequestFullscreen) {
+      this.stage.webkitRequestFullscreen();
+    } else if (this.video.webkitEnterFullscreen) {
+      this.video.webkitEnterFullscreen();
+    }
+
+    if (window.innerWidth <= 1024) {
+      try {
+        await screen.orientation?.lock?.("landscape");
+      } catch {}
     }
   }
 
@@ -642,6 +674,8 @@ export class AnimePlayer {
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("mouseup", this.onMouseUp);
+    document.removeEventListener("fullscreenchange", this.onFsChange);
+    document.removeEventListener("webkitfullscreenchange", this.onFsChange);
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;

@@ -982,6 +982,7 @@ async function renderWatch(slug, epParam, signal) {
                 <div class="toggle-group">
                   <button class="btn btn-secondary btn-sm" id="btn-prev-ep">&lsaquo; Prev Ep</button>
                   <button class="btn btn-secondary btn-sm" id="btn-next-ep">Next Ep &rsaquo;</button>
+                  <button class="btn btn-secondary btn-sm mobile-only-inline" id="btn-landscape">Landscape</button>
                   <button class="btn btn-secondary btn-sm" id="btn-save-anime">${inList ? "In My List" : "+ My List"}</button>
                   <a class="btn btn-primary btn-sm hidden" id="btn-downloads" download>Download</a>
                 </div>
@@ -1363,6 +1364,7 @@ async function renderWatch(slug, epParam, signal) {
     });
     document.getElementById("btn-prev-ep")?.addEventListener("click", () => stepEpisode(-1));
     document.getElementById("btn-next-ep")?.addEventListener("click", () => stepEpisode(1));
+    document.getElementById("btn-landscape")?.addEventListener("click", () => activePlayer?.toggleFullscreen());
 
     const bindPrefToggle = (id, key) => {
       document.getElementById(id)?.addEventListener("click", (e) => {
