@@ -696,8 +696,8 @@ export class AnimePlayer {
     this.autoSkippedOutro = false;
     this.thumbCues = [];
     this.grantToken = grantToken;
-    this.tokenTtlMs = tokenTtlMs || 180_000;
-    this.manifestTtlMs = manifestTtlMs || 300_000;
+    this.tokenTtlMs = tokenTtlMs || 90_000;
+    this.manifestTtlMs = manifestTtlMs || 120_000;
     this.streamIssuedAt = Date.now();
     this.urlIssuedAt.clear();
     this.urlIssuedAt.set(playlistUrl, this.streamIssuedAt);
@@ -711,7 +711,7 @@ export class AnimePlayer {
       this.keepAliveTimer = setInterval(() => {
         if (this.destroyed || !this.grantToken || this.video.paused) return;
         apiPost("/api/playback/renew", { grantToken: this.grantToken }).catch(() => {});
-      }, 105_000);
+      }, 55_000);
     }
 
     for (const tr of [...this.video.querySelectorAll("track")]) tr.remove();

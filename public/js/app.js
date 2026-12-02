@@ -1249,7 +1249,14 @@ async function renderWatch(slug, epParam, signal) {
       dlBtn?.classList.add("hidden");
 
       try {
-        const stream = await apiPost("/api/playback/source", { sourceToken }, signal);
+        const stream = await apiPost(
+          "/api/playback/source",
+          {
+            sourceToken,
+            prevGrantToken: activePlayer?.grantToken || undefined,
+          },
+          signal
+        );
         if (!watchState || signal.aborted) return;
         const ep = watchState.currentEp;
         const resumeAt = getEpisodeProgress(slug, ep?.num);

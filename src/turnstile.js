@@ -111,11 +111,16 @@ export async function verifyTurnstileToken({
   const tsHost = String(data.hostname || "").toLowerCase();
   const normalizedReqHost = String(requestHost || "").split(":")[0].toLowerCase();
 
+  if (IS_PRODUCTION && !tsHost) {
+    recordSecurityEvent("turnstile_hostname_mismatch", { ip: remoteIp, tsHost: "", reqHost: normalizedReqHost });
+    return { ok: false, status: 403, reason: "Verification domain missing" };
+  }
+
   // Official Cloudflare dummy keys return "example.com" — permitted ONLY in non-production
   const isCloudflareDummyHost = !IS_PRODUCTION && tsHost === "example.com";
   if (tsHost && !isCloudflareDummyHost) {
     const allowedMatch =
-      ALLOWED_APP_HOSTS.size === 0 ||
+      (!IS_PRODUCTION && ALLOWED_APP_HOSTS.size === 0) ||
       ALLOWED_APP_HOSTS.has(tsHost) ||
       tsHost === normalizedReqHost;
     if (!allowedMatch || (normalizedReqHost && tsHost !== normalizedReqHost)) {

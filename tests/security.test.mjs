@@ -48,13 +48,16 @@ const { rewriteThumbsVtt, validateImagePayload, validateSegmentPayload } = await
   `file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`
 );
 const {
+  anonymizeIp,
   clearSecurityEventsForTest,
   getRecentSecurityEvents,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/monitor.js`);
 const {
+  acquireDistributedDownloadLock,
   flushBandwidthToRedis,
   getRedisModeStatus,
   registerConcurrentStream,
+  releaseDistributedDownloadLock,
   resetRedisStateForTest,
   setRedisTransportForTest,
   trackMediaBandwidthLocally,
@@ -164,6 +167,13 @@ function createSharedMockRedis() {
         const z = zsets.get(cmd[1]);
         return z && isAlive(z) ? z.members.size : 0;
       }
+      if (op === "DEL") {
+        let rem = 0;
+        for (const k of cmd.slice(1)) {
+          if (kv.delete(k) || sets.delete(k) || zsets.delete(k)) rem++;
+        }
+        return rem;
+      }
       if (op === "ZREM") {
         const z = zsets.get(cmd[1]);
         return z && z.members.delete(cmd[2]) ? 1 : 0;
@@ -172,7 +182,7 @@ function createSharedMockRedis() {
         const numKeys = Number(cmd[2]);
         const keys = cmd.slice(3, 3 + numKeys);
         const args = cmd.slice(3 + numKeys);
-        const [banKey, rlKey, nonceKey, crawlKey] = keys;
+        const [banKey, rlKey, nonceKey, crawlKey, browseCrawlKey] = keys;
         const rlMax = Number(args[0]);
         const rlWin = Number(args[1]);
         const checkNonce = Number(args[2]);
@@ -181,6 +191,8 @@ function createSharedMockRedis() {
         const crawlMax = Number(args[5]);
         const crawlWin = Number(args[6]);
         const banSec = Number(args[7]);
+        const browseKey = args[8] || "";
+        const browseMax = Number(args[9] || 60);
 
         const ban = getKv(banKey);
         if (ban) {
@@ -210,6 +222,18 @@ function createSharedMockRedis() {
           cs.members.add(titleSlug);
           if (cs.members.size > crawlMax) {
             kv.set(banKey, { val: "crawl", expAt: Date.now() + banSec * 1000 });
+            return [0, "SCRAPE_BLOCK", banSec];
+          }
+        }
+        if (browseKey && browseCrawlKey) {
+          let bcs = sets.get(browseCrawlKey);
+          if (!bcs || !isAlive(bcs)) {
+            bcs = { members: new Set(), expAt: Date.now() + crawlWin * 1000 };
+            sets.set(browseCrawlKey, bcs);
+          }
+          bcs.members.add(browseKey);
+          if (bcs.members.size > browseMax) {
+            kv.set(banKey, { val: "browse_crawl", expAt: Date.now() + banSec * 1000 });
             return [0, "SCRAPE_BLOCK", banSec];
           }
         }
@@ -864,4 +888,169 @@ test("Emergency switches (blockMedia, disableDownloads) and REDIS_FAIL_MODE=clos
   });
   assert.equal(proc.status, 0, proc.stderr);
   assert.equal(JSON.parse(proc.stdout.trim()).status, 503);
+});
+
+test("Stage 3 hardening: fail-closed prod Redis/hosts, browse scrape block, isolate sync on /m/, dl locks, source swap, session renew abuse, and IPv6 /64", async () => {
+  const baseProdEnv = {
+    PATH: process.env.PATH,
+    PRIMARY_SITE: "https://catalog.example.test",
+    VRF_KEY: "vrf_shared",
+    STREAM_AES_KEY: "0123456789abcdef",
+    STREAM_AES_IV: "fedcba9876543210",
+    CDN_TOKEN_SECRET: "cdn_secret_1234567890",
+    SESSION_SECRET: "b".repeat(64),
+    TURNSTILE_SITE_KEY: "real_site_key_placeholder",
+    TURNSTILE_SECRET_KEY: "real_secret_key_placeholder",
+    NODE_ENV: "production",
+  };
+
+  // [H-1] & [M-3] Off-Vercel production rejects missing UPSTASH_REDIS_* and missing ALLOWED_APP_HOSTS
+  const noRedisProd = spawnSync(
+    process.execPath,
+    ["-e", `import('./src/config.js').catch(e=>{console.error(e.message);process.exit(3)})`],
+    { cwd: ROOT, env: { ...baseProdEnv, ALLOWED_APP_HOSTS: "www.skyeverse.in" }, encoding: "utf8" }
+  );
+  assert.equal(noRedisProd.status, 3);
+  assert.match(noRedisProd.stderr, /Upstash Redis/i);
+
+  const noHostsProd = spawnSync(
+    process.execPath,
+    ["-e", `import('./src/config.js').catch(e=>{console.error(e.message);process.exit(4)})`],
+    {
+      cwd: ROOT,
+      env: {
+        ...baseProdEnv,
+        UPSTASH_REDIS_REST_URL: "https://mock-redis.example.test",
+        UPSTASH_REDIS_REST_TOKEN: "mock_tok",
+      },
+      encoding: "utf8",
+    }
+  );
+  assert.equal(noHostsProd.status, 4);
+  assert.match(noHostsProd.stderr, /ALLOWED_APP_HOSTS/);
+
+  // [L-1] IPv6 /64 addresses from the same prefix hash identically
+  assert.equal(anonymizeIp("2001:db8:abcd:1::1"), anonymizeIp("2001:db8:abcd:1::cafe"));
+  assert.notEqual(anonymizeIp("2001:db8:abcd:1::1"), anonymizeIp("2001:db8:abcd:2::1"));
+
+  // [M-2] Source switch replaceGid keeps user on 1 active concurrency slot cleanly
+  for (let i = 0; i < 5; i++) {
+    const sw = await registerConcurrentStream({
+      ip: "198.51.100.88",
+      sid: "sid-switch",
+      gid: `gid-${i}`,
+      replaceGid: i > 0 ? `gid-${i - 1}` : "",
+    });
+    assert.equal(sw.allowed, true);
+  }
+  const extraConcurrent = await registerConcurrentStream({
+    ip: "198.51.100.88",
+    sid: "sid-switch-2",
+    gid: "gid-extra-1",
+  });
+  const thirdConcurrent = await registerConcurrentStream({
+    ip: "198.51.100.88",
+    sid: "sid-switch-3",
+    gid: "gid-extra-2",
+  });
+  assert.equal(extraConcurrent.allowed, true);
+  assert.equal(thirdConcurrent.allowed, false);
+
+  // [M-1] Distributed download lock prevents parallel /d/ clones globally across lambdas
+  assert.equal(await acquireDistributedDownloadLock("198.51.100.90", "lock-1"), true);
+  assert.equal(await acquireDistributedDownloadLock("198.51.100.90", "lock-2"), false);
+  await releaseDistributedDownloadLock("198.51.100.90");
+  assert.equal(await acquireDistributedDownloadLock("198.51.100.90", "lock-3"), true);
+  await releaseDistributedDownloadLock("198.51.100.90");
+
+  // [H-2] Catalog browse scrape (>60 unique pages) triggers SCRAPE_BLOCK ban across tiers
+  const sess = await createVerifiedSession(BASE_A);
+  const { upstream } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+  const origFetchPage = upstream.fetchPage;
+  const origFetchAjax = upstream.fetchAjax;
+  upstream.fetchPage = async () => ({
+    html: `<div class="scaff items"><a class="item" href="/watch/a-1"><div class="name">A1</div></a></div>`,
+    finalUrl: "https://catalog.example.test/filter",
+  });
+  upstream.fetchAjax = async () => ({
+    result: `<div class="scaff items"><a class="item" href="/watch/a-2"><div class="name">A2</div></a></div>`,
+  });
+  try {
+    // 61 unique catalog browse/row probes exceed SCRAPE_PAGES_LIMIT=60
+    // Spread across /row (max 60/min) and /browse (max 45/min) so per-minute limit isn't hit first
+    for (let p = 1; p <= 35; p++) {
+      const r = await fetch(`${BASE_A}/api/catalog/browse?mode=filter&page=${p}`, {
+        headers: authHeaders(sess),
+      });
+      assert.equal(r.status, 200);
+    }
+    for (let p = 1; p <= 25; p++) {
+      const r = await fetch(`${BASE_A}/api/catalog/row/all?page=${p}`, {
+        headers: authHeaders(sess),
+      });
+      assert.equal(r.status, 200);
+    }
+    const blockedBrowse = await fetch(`${BASE_B}/api/catalog/row/sub?page=99`, {
+      headers: authHeaders(sess),
+    });
+    assert.equal(blockedBrowse.status, 429);
+    // Cross-tier ban also blocks /api/meta immediately
+    const metaBanned = await fetch(`${BASE_A}/api/meta`, { headers: authHeaders(sess) });
+    assert.equal(metaBanned.status, 429);
+  } finally {
+    upstream.fetchPage = origFetchPage;
+    upstream.fetchAjax = origFetchAjax;
+  }
+
+  // [H-3] Cold /m/*.m3u8 endpoint syncs Redis anisora:ban and anisora:emergency directly
+  const coldManifestScript = `
+    import http from "node:http";
+    const { setRedisTransportForTest } = await import("./src/redis.js");
+    const { vault } = await import("./src/security.js");
+    setRedisTransportForTest((cmd) => {
+      if (cmd[0] === "SET") return { result: "OK" };
+      if (cmd[0] === "EVAL") return { result: [1, "OK", 1, ""] };
+      if (cmd[0] === "GET" && cmd[1] === "anisora:emergency") return { result: JSON.stringify({ blockMedia: true }) };
+      return { result: null };
+    });
+    const { default: childApp } = await import("./server.js");
+    const srv = http.createServer(childApp);
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    const { setTurnstileVerifierForTest } = await import("./src/turnstile.js");
+    setTurnstileVerifierForTest(async () => ({ success: true, hostname: "127.0.0.1", action: "session_init" }));
+    const rSess = await fetch("http://127.0.0.1:" + port + "/api/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "ColdSync/1.0" },
+      body: JSON.stringify({ turnstileToken: "valid-cold-sync" }),
+    });
+    const cookie = rSess.headers.get("set-cookie").split(";")[0];
+    // Next check /m/ on same cold isolate after Redis sets blockMedia
+    const mRes = await fetch("http://127.0.0.1:" + port + "/m/anything.m3u8", {
+      headers: { Cookie: cookie, "User-Agent": "ColdSync/1.0" },
+    });
+    console.log(JSON.stringify({ mStatus: mRes.status }));
+    srv.closeAllConnections?.();
+    srv.close();
+  `;
+  const mSyncProc = spawnSync(process.execPath, ["--input-type=module", "-e", coldManifestScript], {
+    cwd: ROOT,
+    env: { ...process.env, ANISORA_NO_LISTEN: "1" },
+    encoding: "utf8",
+  });
+  assert.equal(mSyncProc.status, 0, mSyncProc.stderr);
+  assert.equal(JSON.parse(mSyncProc.stdout.trim()).mStatus, 503);
+
+  // [M-3c] Repeated unauthenticated POST /api/session/renew flood triggers 429 block after ABUSE_FAIL_LIMIT
+  resetRedisStateForTest();
+  const rFlood = createSharedMockRedis();
+  setRedisTransportForTest((cmd) => ({ result: rFlood.exec(cmd) }));
+  for (let i = 0; i < 14; i++) {
+    const r = await fetch(`${BASE_A}/api/session/renew`, { method: "POST" });
+    assert.equal(r.status, 401);
+  }
+  const rBan = await fetch(`${BASE_A}/api/session/renew`, { method: "POST" });
+  assert.equal(rBan.status, 429);
+  const rAfter = await fetch(`${BASE_B}/api/session/renew`, { method: "POST" });
+  assert.equal(rAfter.status, 429);
 });

@@ -3,6 +3,7 @@ import {
   BANDWIDTH_QUOTA_BYTES,
   CONCURRENT_STREAM_LIMIT,
   REDIS_FAIL_MODE,
+  SCRAPE_PAGES_LIMIT,
   SCRAPE_TITLES_LIMIT,
   TEMP_BLOCK_SECONDS,
   UPSTASH_REDIS_REST_TOKEN,
@@ -11,9 +12,9 @@ import {
 import { anonymizeIp, getEnvEmergencyControls, recordSecurityEvent } from "./monitor.js";
 
 const CIRCUIT_BREAKER_MS = 30_000;
-const EMERGENCY_CACHE_MS = 15_000;
+const EMERGENCY_CACHE_MS = 10_000;
 const REDIS_TIMEOUT_MS = 1_500;
-const LOCAL_BAN_CACHE_MS = 20_000;
+const LOCAL_BAN_CACHE_MS = 10_000;
 
 let circuitOpenUntil = 0;
 let lastOutageLogAt = 0;
@@ -25,8 +26,10 @@ const localBuckets = new Map(); // key -> { count, resetAt }
 const localNonces = new Map(); // key -> expMs
 const localTurnstileUsed = new Map(); // hash -> expMs
 const localCrawlSets = new Map(); // ipHash -> { items: Set, exp }
+const localBrowseCrawlSets = new Map(); // ipHash -> { items: Set, exp }
 const localFailCounts = new Map(); // ipHash -> { count, exp }
 const localStreamGrants = new Map(); // scopeKey -> Map(gid -> expMs)
+const localDlLocks = new Map(); // ipHash -> { id, exp }
 const localBandwidth = new Map(); // dayKey -> { bytes, exp }
 const localBanHintCache = new Map(); // ipHash -> { blocked: bool, exp }
 const pendingBwDeltas = new Map(); // ipHash -> bytes not yet flushed to Redis
@@ -49,8 +52,10 @@ export function resetRedisStateForTest() {
   localNonces.clear();
   localTurnstileUsed.clear();
   localCrawlSets.clear();
+  localBrowseCrawlSets.clear();
   localFailCounts.clear();
   localStreamGrants.clear();
+  localDlLocks.clear();
   localBandwidth.clear();
   localBanHintCache.clear();
   pendingBwDeltas.clear();
@@ -65,7 +70,7 @@ setInterval(() => {
       if (exp <= now) map.delete(k);
     }
   }
-  for (const map of [localBuckets, localCrawlSets, localFailCounts, localBandwidth]) {
+  for (const map of [localBuckets, localCrawlSets, localBrowseCrawlSets, localFailCounts, localBandwidth, localDlLocks]) {
     for (const [k, v] of map) {
       const exp = v.resetAt ?? v.exp ?? 0;
       if (exp <= now) map.delete(k);
@@ -240,6 +245,7 @@ local banKey = KEYS[1]
 local rlKey = KEYS[2]
 local nonceKey = KEYS[3]
 local crawlKey = KEYS[4]
+local browseCrawlKey = KEYS[5]
 
 local rlMax = tonumber(ARGV[1])
 local rlWin = tonumber(ARGV[2])
@@ -249,6 +255,8 @@ local titleSlug = ARGV[5]
 local crawlMax = tonumber(ARGV[6])
 local crawlWin = tonumber(ARGV[7])
 local banSec = tonumber(ARGV[8])
+local browseKey = ARGV[9]
+local browseMax = tonumber(ARGV[10])
 
 local banTtl = redis.call("TTL", banKey)
 if banTtl and banTtl > 0 then
@@ -285,6 +293,19 @@ if titleSlug ~= "" then
   end
 end
 
+if browseKey ~= "" then
+  redis.call("SADD", browseCrawlKey, browseKey)
+  local bTtl = redis.call("TTL", browseCrawlKey)
+  if bTtl < 0 then
+    redis.call("EXPIRE", browseCrawlKey, crawlWin)
+  end
+  local bUniq = redis.call("SCARD", browseCrawlKey)
+  if bUniq > browseMax then
+    redis.call("SET", banKey, "browse_crawl", "EX", banSec)
+    return {0, "SCRAPE_BLOCK", banSec}
+  end
+end
+
 local emRaw = redis.call("GET", "anisora:emergency")
 return {1, "OK", rlCount, emRaw or ""}
 `;
@@ -297,6 +318,7 @@ export async function enforceDistributedApiGate({
   max,
   windowSec,
   titleSlug = "",
+  browseKey = "",
 }) {
   const ipHash = anonymizeIp(ip);
   const now = Date.now();
@@ -352,6 +374,24 @@ export async function enforceDistributedApiGate({
       }
     }
 
+    if (browseKey) {
+      let bc = localBrowseCrawlSets.get(ipHash);
+      if (!bc || bc.exp <= now) {
+        bc = { items: new Set(), exp: now + 600_000 };
+        localBrowseCrawlSets.set(ipHash, bc);
+      }
+      bc.items.add(browseKey);
+      if (bc.items.size > SCRAPE_PAGES_LIMIT) {
+        localBans.set(ipHash, now + TEMP_BLOCK_SECONDS * 1000);
+        return {
+          allowed: false,
+          reason: "SCRAPE_BLOCK",
+          retryAfter: TEMP_BLOCK_SECONDS,
+          mode: "degraded-local",
+        };
+      }
+    }
+
     return { allowed: true, reason: "OK", mode: "degraded-local" };
   };
 
@@ -366,11 +406,12 @@ export async function enforceDistributedApiGate({
       `anisora:rl:${tier}:${ipHash}:${bucket}`,
       `anisora:nonce:${sid || "anon"}:${nonce || "none"}`,
       `anisora:crawl:${ipHash}`,
+      `anisora:bcrawl:${ipHash}`,
     ];
     const res = await execRedisCommand([
       "EVAL",
       API_GATE_LUA,
-      "4",
+      "5",
       ...keys,
       String(max),
       String(windowSec),
@@ -380,6 +421,8 @@ export async function enforceDistributedApiGate({
       String(SCRAPE_TITLES_LIMIT),
       "600",
       String(TEMP_BLOCK_SECONDS),
+      String(browseKey || ""),
+      String(SCRAPE_PAGES_LIMIT),
     ]);
 
     const ok = Number(res?.[0]) === 1;
@@ -477,7 +520,13 @@ export async function recordAbuseFailure(ip, kind, sid = "") {
   }
 }
 
-export async function registerConcurrentStream({ ip, sid, gid, ttlSec = 180 }) {
+export async function registerConcurrentStream({
+  ip,
+  sid,
+  gid,
+  replaceGid = "",
+  ttlSec = 180,
+}) {
   const ipHash = anonymizeIp(ip);
   const now = Date.now();
   const expMs = now + ttlSec * 1000;
@@ -491,6 +540,9 @@ export async function registerConcurrentStream({ ip, sid, gid, ttlSec = 180 }) {
     }
     for (const [k, e] of m) {
       if (e <= now) m.delete(k);
+    }
+    if (replaceGid) {
+      m.delete(replaceGid);
     }
     if (!m.has(gid) && m.size >= CONCURRENT_STREAM_LIMIT) {
       recordSecurityEvent("concurrent_stream_limit", { ip, sid });
@@ -508,6 +560,7 @@ export async function registerConcurrentStream({ ip, sid, gid, ttlSec = 180 }) {
       ["GET", `anisora:ban:${ipHash}`],
       ["GET", bwKey],
       ["ZREMRANGEBYSCORE", streamKey, "-inf", String(now)],
+      ["ZREM", streamKey, replaceGid || "__none__"],
       ["ZADD", streamKey, String(expMs), gid],
       ["ZCARD", streamKey],
       ["EXPIRE", streamKey, String(ttlSec + 60)],
@@ -520,7 +573,7 @@ export async function registerConcurrentStream({ ip, sid, gid, ttlSec = 180 }) {
       recordSecurityEvent("bandwidth_quota_exceeded", { ip, sid, usedBytes });
       return { allowed: false, reason: "QUOTA", retryAfter: 3600, mode: "redis" };
     }
-    const activeCount = Number(res[4]?.result || 0);
+    const activeCount = Number(res[5]?.result || 0);
     if (activeCount > CONCURRENT_STREAM_LIMIT) {
       await execRedisCommand(["ZREM", streamKey, gid]).catch(() => {});
       recordSecurityEvent("concurrent_stream_limit", { ip, sid, activeCount });
@@ -530,6 +583,83 @@ export async function registerConcurrentStream({ ip, sid, gid, ttlSec = 180 }) {
   } catch (err) {
     return handleStorageFailure(err, degraded);
   }
+}
+
+/**
+ * Checks distributed ban & emergency state on playlist/download boundaries (with 10s
+ * per-isolate memoization so individual /sg/ segments incur 0 Redis overhead while cold
+ * lambdas sync bans & emergency switches within seconds).
+ */
+export async function checkMediaIsolateState(ip) {
+  const ipHash = anonymizeIp(ip);
+  const now = Date.now();
+  const cachedHint = localBanHintCache.get(ipHash);
+  const emergencyFresh = now < emergencyCache.exp;
+
+  if (cachedHint && cachedHint.exp > now && emergencyFresh) {
+    return { blocked: cachedHint.blocked, emergency: emergencyCache.value };
+  }
+
+  if (!isRedisConfigured()) {
+    return {
+      blocked: isIpSoftBlockedInInstance(ip),
+      emergency: getEffectiveEmergencyControls(),
+    };
+  }
+
+  try {
+    const res = await execRedisPipeline([
+      ["GET", `anisora:ban:${ipHash}`],
+      ["GET", "anisora:emergency"],
+    ]);
+    const banned = Boolean(res?.[0]?.result);
+    localBanHintCache.set(ipHash, { blocked: banned, exp: now + LOCAL_BAN_CACHE_MS });
+
+    const emRaw = res?.[1]?.result;
+    if (emRaw) {
+      try {
+        const parsed = JSON.parse(String(emRaw));
+        emergencyCache = {
+          exp: now + EMERGENCY_CACHE_MS,
+          value: { ...getEnvEmergencyControls(), ...parsed },
+        };
+      } catch {}
+    } else {
+      emergencyCache = { exp: now + EMERGENCY_CACHE_MS, value: getEnvEmergencyControls() };
+    }
+    return { blocked: banned || isIpSoftBlockedInInstance(ip), emergency: emergencyCache.value };
+  } catch {
+    return {
+      blocked: isIpSoftBlockedInInstance(ip),
+      emergency: getEffectiveEmergencyControls(),
+    };
+  }
+}
+
+export async function acquireDistributedDownloadLock(ip, lockId) {
+  const ipHash = anonymizeIp(ip);
+  const now = Date.now();
+  const degraded = () => {
+    const cur = localDlLocks.get(ipHash);
+    if (cur && cur.exp > now && cur.id !== lockId) return false;
+    capMap(localDlLocks, 5000);
+    localDlLocks.set(ipHash, { id: lockId, exp: now + 45_000 });
+    return true;
+  };
+  if (!isRedisConfigured()) return degraded();
+  try {
+    const res = await execRedisCommand(["SET", `anisora:dl:${ipHash}`, lockId, "EX", "45", "NX"]);
+    return res === "OK";
+  } catch {
+    return degraded();
+  }
+}
+
+export async function releaseDistributedDownloadLock(ip) {
+  const ipHash = anonymizeIp(ip);
+  localDlLocks.delete(ipHash);
+  if (!isRedisConfigured()) return;
+  await execRedisCommand(["DEL", `anisora:dl:${ipHash}`]).catch(() => {});
 }
 
 /**

@@ -47,6 +47,7 @@ export async function resolveSealedStream({
   epKey = "",
   sid,
   clientIp = "",
+  replaceGid = "",
   titleLabel,
 }) {
   const gid = b64url(crypto.randomBytes(12));
@@ -54,6 +55,7 @@ export async function resolveSealedStream({
     ip: clientIp,
     sid,
     gid,
+    replaceGid,
     ttlSec: 180,
   });
   if (!streamLimit.allowed) {

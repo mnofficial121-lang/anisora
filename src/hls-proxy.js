@@ -1,10 +1,13 @@
+import crypto from "node:crypto";
 import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
 import { signCdnUrl } from "./crypto.js";
 import { recordSecurityEvent } from "./monitor.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
 import {
+  acquireDistributedDownloadLock,
   flushBandwidthToRedis,
   recordAbuseFailure,
+  releaseDistributedDownloadLock,
   trackMediaBandwidthLocally,
 } from "./redis.js";
 import {
@@ -194,7 +197,24 @@ export function rewriteThumbsVtt(text, baseVttUrl, sid) {
 }
 
 const imgCache = new Map();
-const MAX_IMG_CACHE = 250;
+const MAX_IMG_CACHE = 60;
+const imgRateBuckets = new Map(); // ip -> { count, resetAt }
+
+function allowImageRequest(ip) {
+  const now = Date.now();
+  const key = String(ip || "unknown");
+  let b = imgRateBuckets.get(key);
+  if (!b || b.resetAt <= now) {
+    if (imgRateBuckets.size >= 5000) {
+      const oldest = imgRateBuckets.keys().next().value;
+      if (oldest) imgRateBuckets.delete(oldest);
+    }
+    b = { count: 0, resetAt: now + 60_000 };
+    imgRateBuckets.set(key, b);
+  }
+  b.count += 1;
+  return b.count <= 120;
+}
 
 // Concurrent download caps (FIND-05)
 const activeSessionDownloads = new Map();
@@ -259,10 +279,11 @@ export function parseMediaPathToken(rawPath) {
 }
 
 export function registerVaultMediaRoutes(app) {
+  const manifestAuth = requireMediaAuth("media:play", { checkRedisControl: true });
   const playAuth = requireMediaAuth("media:play");
-  const dlAuth = requireMediaAuth("media:download");
+  const dlAuth = requireMediaAuth("media:download", { checkRedisControl: true });
 
-  app.get("/m/:id.m3u8", playAuth, async (req, res) => {
+  app.get("/m/:id.m3u8", manifestAuth, async (req, res) => {
     try {
       const meta = vault.openWithMeta(req.params.id, req.session.id, ["m3u8"]);
       const entry = meta?.data;
@@ -365,12 +386,17 @@ export function registerVaultMediaRoutes(app) {
 
   app.get("/img/:id", playAuth, async (req, res) => {
     try {
+      if (!allowImageRequest(req.clientIp)) {
+        res.setHeader("Retry-After", "60");
+        return res.status(429).end();
+      }
       const entry = vault.open(req.params.id, req.session.id, "img");
       if (!entry) return res.status(404).end();
       await assertSafeHttpsTarget(entry.url);
 
       const cached = imgCache.get(entry.url);
       if (cached && cached.exp > Date.now()) {
+        trackMediaBandwidthLocally(req.clientIp, cached.buf.length);
         res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
         res.setHeader("Content-Type", cached.contentType);
         res.setHeader("Cache-Control", "private, max-age=3600");
@@ -429,6 +455,7 @@ export function registerVaultMediaRoutes(app) {
       res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
       res.setHeader("Content-Type", verifiedMime);
       res.setHeader("Cache-Control", "private, max-age=3600");
+      trackMediaBandwidthLocally(req.clientIp, buf.length);
       return res.send(buf);
     } catch {
       return res.status(404).end();
@@ -445,6 +472,13 @@ export function registerVaultMediaRoutes(app) {
 
     const sessionActive = activeSessionDownloads.get(sid) || 0;
     if (sessionActive >= 1 || activeGlobalDownloads >= MAX_GLOBAL_DOWNLOADS) {
+      res.setHeader("Retry-After", "15");
+      return res.status(429).send("Concurrent download limit reached");
+    }
+
+    const dlLockId = crypto.randomUUID();
+    const gotDistLock = await acquireDistributedDownloadLock(req.clientIp, dlLockId);
+    if (!gotDistLock) {
       res.setHeader("Retry-After", "15");
       return res.status(429).send("Concurrent download limit reached");
     }
@@ -542,6 +576,7 @@ export function registerVaultMediaRoutes(app) {
       const cur = (activeSessionDownloads.get(sid) || 1) - 1;
       if (cur <= 0) activeSessionDownloads.delete(sid);
       else activeSessionDownloads.set(sid, cur);
+      await releaseDistributedDownloadLock(req.clientIp).catch(() => {});
     }
   });
 

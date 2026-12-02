@@ -101,7 +101,10 @@ function readTurnstileConfig() {
   if (requireTurnstile) {
     if (!siteKey) MISSING_ENV.push("TURNSTILE_SITE_KEY");
     if (!secretKey) MISSING_ENV.push("TURNSTILE_SECRET_KEY");
-    if (VERCEL_ENV === "production") {
+    const disallowDummy =
+      VERCEL_ENV === "production" ||
+      (IS_PRODUCTION && VERCEL_ENV !== "preview" && process.env.ALLOW_DUMMY_TURNSTILE !== "1");
+    if (disallowDummy) {
       if (CLOUDFLARE_DUMMY_KEYS.has(siteKey) || /^(replace_with|changeme)/i.test(siteKey)) {
         INVALID_ENV.push("TURNSTILE_SITE_KEY");
       }
@@ -122,11 +125,28 @@ const tsCfg = readTurnstileConfig();
 export const TURNSTILE_SITE_KEY = tsCfg.siteKey;
 export const TURNSTILE_SECRET_KEY = tsCfg.secretKey;
 
+export const REDIS_FAIL_MODE =
+  String(process.env.REDIS_FAIL_MODE || "degraded").toLowerCase() === "closed"
+    ? "closed"
+    : "degraded";
+
 function readUpstashConfig() {
   const url = String(process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/+$/, "");
   const token = String(process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
-  if (url && !token) INVALID_ENV.push("UPSTASH_REDIS_REST_TOKEN");
-  if (!url && token) INVALID_ENV.push("UPSTASH_REDIS_REST_URL");
+  const requireRedis =
+    (IS_PRODUCTION && process.env.REQUIRE_REDIS !== "0") || REDIS_FAIL_MODE === "closed";
+
+  if (!url && (token || requireRedis)) {
+    MISSING_ENV.push("UPSTASH_REDIS_REST_URL");
+  }
+  if (!token && (url || requireRedis)) {
+    MISSING_ENV.push("UPSTASH_REDIS_REST_TOKEN");
+  }
+  if (requireRedis && !IS_VERCEL && (!url || !token)) {
+    throw new Error(
+      "Missing required Upstash Redis configuration: UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN"
+    );
+  }
   if (url) {
     try {
       const u = new URL(url);
@@ -143,10 +163,6 @@ function readUpstashConfig() {
 const redisCfg = readUpstashConfig();
 export const UPSTASH_REDIS_REST_URL = redisCfg.url;
 export const UPSTASH_REDIS_REST_TOKEN = redisCfg.token;
-export const REDIS_FAIL_MODE =
-  String(process.env.REDIS_FAIL_MODE || "degraded").toLowerCase() === "closed"
-    ? "closed"
-    : "degraded";
 
 function buildAllowedAppHosts() {
   const raw = String(process.env.ALLOWED_APP_HOSTS || "")
@@ -175,6 +191,14 @@ function buildAllowedAppHosts() {
     hosts.add("127.0.0.1:3457");
     hosts.add("localhost:3457");
   }
+  if (IS_PRODUCTION && hosts.size === 0) {
+    MISSING_ENV.push("ALLOWED_APP_HOSTS");
+    if (!IS_VERCEL) {
+      throw new Error(
+        "Missing required production host allowlist: ALLOWED_APP_HOSTS"
+      );
+    }
+  }
   return hosts;
 }
 
@@ -189,6 +213,7 @@ function positiveInt(envVal, fallback) {
 export const CONCURRENT_STREAM_LIMIT = positiveInt(process.env.CONCURRENT_STREAM_LIMIT, 2);
 export const BANDWIDTH_QUOTA_BYTES = positiveInt(process.env.BANDWIDTH_QUOTA_MB, 4096) * 1024 * 1024;
 export const SCRAPE_TITLES_LIMIT = positiveInt(process.env.SCRAPE_TITLES_LIMIT, 25);
+export const SCRAPE_PAGES_LIMIT = positiveInt(process.env.SCRAPE_PAGES_LIMIT, 60);
 export const ABUSE_FAIL_LIMIT = positiveInt(process.env.ABUSE_FAIL_LIMIT, 15);
 export const TEMP_BLOCK_SECONDS = positiveInt(process.env.TEMP_BLOCK_SECONDS, 600);
 export const EMERGENCY_BLOCK_MEDIA = process.env.EMERGENCY_BLOCK_MEDIA === "1";

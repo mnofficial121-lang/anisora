@@ -165,10 +165,17 @@ const requireCatalogAuth = requireApiAuth("catalog:read", {
   max: 90,
   windowSec: 60,
 });
+const requireBrowseCrawlAuth = requireApiAuth("catalog:read", {
+  tier: "catalog",
+  max: 60,
+  windowSec: 60,
+  trackBrowseCrawl: true,
+});
 const requireSearchAuth = requireApiAuth("catalog:read", {
   tier: "search",
   max: 45,
   windowSec: 60,
+  trackBrowseCrawl: true,
 });
 const requireTitleAuth = requireApiAuth("catalog:read", {
   tier: "title",
@@ -198,7 +205,8 @@ app.post("/api/session/renew", handleSessionRenew);
 app.all("/api/session/renew", methodNotAllowed("POST"));
 
 app.use("/api/meta", requireCatalogAuth);
-app.use(["/api/catalog/home", "/api/catalog/row", "/api/catalog/surprise", "/api/catalog/schedule"], requireCatalogAuth);
+app.use(["/api/catalog/home", "/api/catalog/surprise"], requireCatalogAuth);
+app.use(["/api/catalog/row", "/api/catalog/schedule"], requireBrowseCrawlAuth);
 app.use(["/api/catalog/search", "/api/catalog/browse"], requireSearchAuth);
 app.use("/api/title/:slug", requireTitleAuth);
 app.use("/api/playback/options", requirePlaybackOptionsAuth);
@@ -619,12 +627,19 @@ app.post("/api/playback/source", async (req, res) => {
       return res.status(403).json({ error: "Source expired" });
     }
 
+    const prevGrantToken =
+      typeof req.body?.prevGrantToken === "string" ? req.body.prevGrantToken : "";
+    const prevGrantMeta = prevGrantToken
+      ? vault.openWithMeta(prevGrantToken, req.session.id, ["grant"])
+      : null;
+
     const sealed = await resolveSealedStream({
       linkId: srvData.linkId,
       watchSlug: srvData.watchSlug,
       epKey: srvData.epKey || meta.ep || "",
       sid: req.session.id,
       clientIp: req.clientIp,
+      replaceGid: prevGrantMeta?.data?.gid || "",
       titleLabel: srvData.titleLabel,
     });
 

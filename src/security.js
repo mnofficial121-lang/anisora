@@ -10,6 +10,7 @@ import {
 import { b64url } from "./crypto.js";
 import { recordSecurityEvent } from "./monitor.js";
 import {
+  checkMediaIsolateState,
   enforceDistributedApiGate,
   getEffectiveEmergencyControls,
   isIpSoftBlockedInInstance,
@@ -32,8 +33,8 @@ export const API_TIMESTAMP_WINDOW_MS = 15 * 1000;
 export const EP_TOKEN_TTL_MS = 30 * 60 * 1000;
 export const SRV_TOKEN_TTL_MS = 20 * 60 * 1000;
 export const PLAY_GRANT_TTL_MS = 45 * 60 * 1000;
-export const MANIFEST_TOKEN_TTL_MS = 5 * 60 * 1000;
-export const SEGMENT_TOKEN_TTL_MS = 3 * 60 * 1000;
+export const MANIFEST_TOKEN_TTL_MS = 2 * 60 * 1000;
+export const SEGMENT_TOKEN_TTL_MS = 90 * 1000;
 export const VTT_TOKEN_TTL_MS = 10 * 60 * 1000;
 export const DL_TOKEN_TTL_MS = 3 * 60 * 1000;
 export const IMG_TOKEN_TTL_MS = 45 * 60 * 1000;
@@ -156,7 +157,7 @@ export function enforceAppHostMiddleware(req, res, next) {
   }
 
   const isAllowed =
-    ALLOWED_APP_HOSTS.size === 0 ||
+    (!IS_PRODUCTION && ALLOWED_APP_HOSTS.size === 0) ||
     ALLOWED_APP_HOSTS.has(host) ||
     ALLOWED_APP_HOSTS.has(hostname);
 
@@ -355,8 +356,17 @@ export async function handleSessionRenew(req, res) {
   }
 
   const ip = getClientIp(req);
+  if (isIpSoftBlockedInInstance(ip)) {
+    res.setHeader("Retry-After", "60");
+    return res.status(429).json({ error: "Too many requests" });
+  }
   const session = getAuthenticatedSession(req);
   if (!session) {
+    const fail = await recordAbuseFailure(ip, "invalid_session_renew");
+    if (fail.blocked) {
+      if (fail.retryAfter) res.setHeader("Retry-After", String(fail.retryAfter));
+      return res.status(429).json({ error: "Too many requests" });
+    }
     return res.status(401).json({ error: "Verification required", requireTurnstile: true });
   }
 
@@ -425,7 +435,7 @@ export async function handleSessionRenew(req, res) {
 
 export function requireApiAuth(
   requiredScope = "catalog:read",
-  { tier = "api", max = 120, windowSec = 60, trackTitleCrawl = false } = {}
+  { tier = "api", max = 120, windowSec = 60, trackTitleCrawl = false, trackBrowseCrawl = false } = {}
 ) {
   return async (req, res, next) => {
     if (req.headers["sec-fetch-site"] === "cross-site") {
@@ -464,6 +474,22 @@ export function requireApiAuth(
     const titleSlug = trackTitleCrawl && typeof req.params?.slug === "string"
       ? req.params.slug.slice(0, 120)
       : "";
+    let browseKey = "";
+    if (trackBrowseCrawl) {
+      const p = String(req.baseUrl || req.path || "");
+      const q = req.query || {};
+      if (p.includes("/browse")) {
+        browseKey = `b:${q.mode || "filter"}:${q.slug || ""}:${q.letter || ""}:${q.page || 1}:${String(q.keyword || "").slice(0, 24)}`;
+      } else if (p.includes("/row")) {
+        browseKey = `r:${req.params?.tab || "all"}:${q.page || 1}`;
+      } else if (p.includes("/search")) {
+        browseKey = `s:${String(q.q || "").trim().toLowerCase().slice(0, 32)}`;
+      } else if (p.includes("/schedule")) {
+        browseKey = `d:${q.day || "week"}:${q.tz || 0}`;
+      } else {
+        browseKey = p.slice(0, 64);
+      }
+    }
 
     const gate = await enforceDistributedApiGate({
       ip,
@@ -473,6 +499,7 @@ export function requireApiAuth(
       max,
       windowSec,
       titleSlug,
+      browseKey,
     });
 
     if (gate.unavailable) {
@@ -494,9 +521,25 @@ export function requireApiAuth(
   };
 }
 
-export function requireMediaAuth(requiredScope = "media:play") {
+export function requireMediaAuth(
+  requiredScope = "media:play",
+  { checkRedisControl = false } = {}
+) {
   return async (req, res, next) => {
-    const emergency = getEffectiveEmergencyControls();
+    if (req.headers["sec-fetch-site"] === "cross-site") {
+      return res.status(403).send("Forbidden");
+    }
+
+    const ip = getClientIp(req);
+    let emergency = getEffectiveEmergencyControls();
+    let softBlocked = isIpSoftBlockedInInstance(ip);
+
+    if (checkRedisControl) {
+      const synced = await checkMediaIsolateState(ip);
+      emergency = synced.emergency;
+      softBlocked = softBlocked || synced.blocked;
+    }
+
     if (emergency.blockMedia && !req.path.startsWith("/img/")) {
       return res.status(503).send("Media temporarily unavailable");
     }
@@ -504,12 +547,7 @@ export function requireMediaAuth(requiredScope = "media:play") {
       return res.status(503).send("Downloads temporarily disabled");
     }
 
-    if (req.headers["sec-fetch-site"] === "cross-site") {
-      return res.status(403).send("Forbidden");
-    }
-
-    const ip = getClientIp(req);
-    if (isIpSoftBlockedInInstance(ip)) {
+    if (softBlocked) {
       res.setHeader("Retry-After", "60");
       return res.status(429).send("Too many requests");
     }
