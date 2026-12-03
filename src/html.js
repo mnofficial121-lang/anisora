@@ -22,17 +22,38 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <link rel="modulepreload" href="/js/player.js" />
 </head>
 <body data-ts-sitekey="__ANISORA_TS_SITEKEY__">
-  <!-- Branded Boot Splash -->
+  <!-- Branded Cinema Premiere Intro -->
   <div id="boot-splash" class="boot-splash" aria-hidden="true">
+    <div class="splash-backdrop" aria-hidden="true">
+      <div class="splash-aurora"></div>
+      <div class="splash-grid"></div>
+      <div class="splash-reel-wall splash-reel-left">
+        <img src="/assets/faces/face-1.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-2.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-3.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-1.png" alt="" decoding="async" />
+      </div>
+      <div class="splash-reel-wall splash-reel-right">
+        <img src="/assets/faces/face-4.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-5.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-6.png" alt="" decoding="async" />
+        <img src="/assets/faces/face-4.png" alt="" decoding="async" />
+      </div>
+      <div class="splash-vignette"></div>
+    </div>
     <div class="splash-inner">
+      <div class="splash-kicker">Anime Cinema Premiere</div>
       <div class="splash-mark">
+        <span class="splash-orbit splash-orbit-outer"></span>
+        <span class="splash-orbit splash-orbit-inner"></span>
         <div class="splash-face-reel">
           <img class="splash-face-img" src="/assets/faces/face-1.png" alt="" decoding="async" />
         </div>
       </div>
       <div class="splash-wordmark">ANI<span>SORA</span></div>
-      <div class="splash-sub">Curated Anime Cinema</div>
+      <div class="splash-sub">Curated HD Anime Cinema</div>
       <div class="splash-track"><div id="splash-progress" class="splash-fill"></div></div>
+      <div class="splash-status">Connecting secure theater session...</div>
     </div>
   </div>
 
@@ -211,10 +232,12 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   </nav>
 
   <div id="turnstile-gate" class="turnstile-gate hidden" role="dialog" aria-modal="true" aria-labelledby="ts-gate-title">
+    <div class="ts-gate-glow" aria-hidden="true"></div>
     <div class="ts-gate-card">
+      <div class="ts-gate-badge">Security Shield</div>
       <div class="ts-gate-brand">ANI<span>SORA</span></div>
       <h2 id="ts-gate-title" class="ts-gate-title">Browser Verification</h2>
-      <p class="ts-gate-desc">Complete this quick check to unlock streaming and search.</p>
+      <p class="ts-gate-desc">Quick automated check to keep streams fast and ad-free.</p>
       <div id="ts-widget-host" class="ts-widget-host"></div>
       <button type="button" id="ts-retry-btn" class="btn btn-secondary btn-sm hidden">Retry Verification</button>
     </div>

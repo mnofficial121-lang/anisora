@@ -1,7 +1,34 @@
 // Ephemeral scoped session metadata (CSRF proof + short expiry window only; never a private secret)
-let sessionState = null;
+const SESSION_META_KEY = "anisora_sess_v2";
+let sessionState = loadSessionCache();
 let sessionPromise = null;
 let turnstileScriptPromise = null;
+
+function loadSessionCache() {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(SESSION_META_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (p && typeof p.csrfToken === "string" && Number.isFinite(p.maxExpiresAt) && p.maxExpiresAt > Date.now() + 30_000) {
+      return p;
+    }
+    sessionStorage.removeItem(SESSION_META_KEY);
+  } catch {}
+  return null;
+}
+
+function saveSessionCache(state) {
+  sessionState = state || null;
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    if (!state) {
+      sessionStorage.removeItem(SESSION_META_KEY);
+    } else {
+      sessionStorage.setItem(SESSION_META_KEY, JSON.stringify(state));
+    }
+  } catch {}
+}
 
 function toBase64Url(bytes) {
   let bin = "";
@@ -42,7 +69,7 @@ function loadTurnstileScript() {
   return turnstileScriptPromise;
 }
 
-if (typeof document !== "undefined" && document.body?.dataset?.tsSitekey) {
+if (!sessionState && typeof document !== "undefined" && document.body?.dataset?.tsSitekey) {
   loadTurnstileScript().catch(() => {});
 }
 
@@ -147,7 +174,7 @@ export async function initSession(force = false) {
         },
       });
       if (renewRes.ok) {
-        sessionState = await renewRes.json();
+        saveSessionCache(await renewRes.json());
         return sessionState;
       }
     }
@@ -162,10 +189,10 @@ export async function initSession(force = false) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      sessionState = null;
+      saveSessionCache(null);
       throw new Error(data.error || "Verification unavailable");
     }
-    sessionState = data;
+    saveSessionCache(data);
     return sessionState;
   })();
 
@@ -210,7 +237,7 @@ async function signedFetch(method, url, bodyStr = "", signal = undefined, retrie
 
   const data = await res.json().catch(() => ({}));
   if ((res.status === 401 || data?.requireTurnstile) && !retried) {
-    sessionState = null;
+    saveSessionCache(null);
     await initSession(true);
     return signedFetch(method, url, bodyStr, signal, true);
   }

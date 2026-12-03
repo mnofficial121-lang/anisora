@@ -71,8 +71,9 @@ if (MISSING_ENV.length > 0 || INVALID_ENV.length > 0) {
   });
 }
 
-// Bounded server-side cache storing raw parsed data (FIND-09)
+// Bounded server-side cache storing raw parsed data with SWR & stampede coalescing (FIND-09)
 const cache = new Map();
+const inflightCache = new Map();
 const MAX_CACHE = 200;
 function getCache(key) {
   const hit = cache.get(key);
@@ -80,12 +81,40 @@ function getCache(key) {
   cache.delete(key);
   return null;
 }
-function setCache(key, data, ttlMs = 90_000) {
+function setCache(key, data, ttlMs = 180_000, staleMs = 600_000) {
   if (!cache.has(key) && cache.size >= MAX_CACHE) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
-  cache.set(key, { data, exp: Date.now() + ttlMs });
+  const now = Date.now();
+  cache.set(key, { data, exp: now + ttlMs, hardExp: now + Math.max(ttlMs, staleMs) });
+}
+async function getOrRefreshCache(key, ttlMs, staleMs, loader) {
+  const now = Date.now();
+  const hit = cache.get(key);
+  if (hit && hit.exp > now) return hit.data;
+  if (hit && hit.hardExp > now) {
+    if (!inflightCache.has(key)) {
+      const p = loader()
+        .then((val) => {
+          if (val !== null && val !== undefined) setCache(key, val, ttlMs, staleMs);
+          return val;
+        })
+        .catch(() => null)
+        .finally(() => inflightCache.delete(key));
+      inflightCache.set(key, p);
+    }
+    return hit.data;
+  }
+  if (inflightCache.has(key)) return inflightCache.get(key);
+  const p = loader()
+    .then((val) => {
+      if (val !== null && val !== undefined) setCache(key, val, ttlMs, staleMs);
+      return val;
+    })
+    .finally(() => inflightCache.delete(key));
+  inflightCache.set(key, p);
+  return p;
 }
 
 // Allowlists for strict query validation (FIND-07)
@@ -222,28 +251,29 @@ app.get("/api/meta", (_req, res) => {
 
 app.get("/api/catalog/home", async (req, res) => {
   try {
-    let raw = getCache("home");
-    if (!raw) {
-      const [homePage, trendingRes, updatedRes, completedPage] = await Promise.all([
+    const raw = await getOrRefreshCache("home", 180_000, 600_000, async () => {
+      const [homePage, trendingRes, updatedRes] = await Promise.all([
         upstream.fetchPage("/home"),
         upstream.fetchAjax("/ajax/home/widget/trending?page=1"),
         upstream.fetchAjax("/ajax/home/widget/updated-all?page=1"),
-        upstream.fetchPage("/status/finished-airing?page=1").catch(() => ({ html: "" })),
       ]);
-
       const { spotlight, topAnime, topTables } = parseHomePage(homePage.html);
-      const completedItems = parseAnimeGrid(completedPage.html).items;
-      raw = {
+      let completed = topTables.completed || [];
+      if (completed.length < 6) {
+        const completedPage = await upstream.fetchPage("/status/finished-airing?page=1").catch(() => ({ html: "" }));
+        const extra = parseAnimeGrid(completedPage.html).items;
+        if (extra.length) completed = extra;
+      }
+      return {
         spotlight,
         topAnime,
         trending: parseAnimeGrid(trendingRes?.result || "").items,
         updatedAll: parseAnimeGrid(updatedRes?.result || "").items,
         newRelease: topTables.newRelease,
         newAdded: topTables.newAdded,
-        completed: completedItems.length ? completedItems : topTables.completed,
+        completed,
       };
-      setCache("home", raw, 90_000);
-    }
+    });
 
     const sid = req.session.id;
     res.json({
@@ -468,13 +498,10 @@ app.get("/api/title/:slug", async (req, res) => {
     const slug = sanitizeSlug(req.params.slug);
     if (!slug) return res.status(400).json({ error: "Invalid title" });
 
-    let raw = getCache(`title:${slug}`);
-    if (!raw) {
+    const raw = await getOrRefreshCache(`title:${slug}`, 240_000, 900_000, async () => {
       const { html } = await upstream.fetchPage(`/watch/${slug}`);
       const detail = parseWatchDetail(html);
-      if (!detail.animeId) {
-        return res.status(404).json({ error: "Title not found" });
-      }
+      if (!detail.animeId) return null;
 
       const vrf = computeVrf(detail.animeId);
       const refererPath = `/watch/${slug}`;
@@ -492,13 +519,15 @@ app.get("/api/title/:slug", async (req, res) => {
           .catch(() => null),
       ]);
 
-      raw = {
+      return {
         detail,
         episodes: parseEpisodes(epRes?.result || ""),
         seasons: parseSeasons(seasonsRes?.result),
         related: parseRelated(orderRes?.result),
       };
-      setCache(`title:${slug}`, raw, 120_000);
+    });
+    if (!raw || !raw.detail?.animeId) {
+      return res.status(404).json({ error: "Title not found" });
     }
 
     const sid = req.session.id;

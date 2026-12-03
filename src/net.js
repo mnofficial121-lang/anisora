@@ -4,11 +4,21 @@ import net from "node:net";
 import { Readable } from "node:stream";
 import { recordSecurityEvent } from "./monitor.js";
 
+let isCustomDnsForTest = false;
 let dnsLookupFn = (hostname, opts) => dns.lookup(hostname, opts);
+const DNS_CACHE_TTL_MS = 60_000;
+const dnsCache = new Map(); // hostname -> { records, exp }
+const keepAliveAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 64,
+  keepAliveMsecs: 15_000,
+});
 
 export function setDnsLookupForTest(fn) {
   if (process.env.NODE_ENV === "test") {
-    dnsLookupFn = typeof fn === "function" ? fn : (h, o) => dns.lookup(h, o);
+    isCustomDnsForTest = typeof fn === "function";
+    dnsLookupFn = isCustomDnsForTest ? fn : (h, o) => dns.lookup(h, o);
+    dnsCache.clear();
   }
 }
 
@@ -141,14 +151,27 @@ export async function assertSafeHttpsTarget(rawUrl, allowedHosts = null) {
     };
   }
 
-  const records = await dnsLookupFn(host, { all: true });
-  if (!Array.isArray(records) || !records.length || records.some((r) => isPrivateIp(r.address))) {
-    recordSecurityEvent("ssrf_blocked", { reason: "resolved_private_ip" });
-    throw new Error("Resolved private IP blocked");
+  const now = Date.now();
+  let sorted;
+  const cachedDns = !isCustomDnsForTest ? dnsCache.get(host) : null;
+  if (cachedDns && cachedDns.exp > now) {
+    sorted = cachedDns.records;
+  } else {
+    const records = await dnsLookupFn(host, { all: true });
+    if (!Array.isArray(records) || !records.length || records.some((r) => isPrivateIp(r.address))) {
+      recordSecurityEvent("ssrf_blocked", { reason: "resolved_private_ip" });
+      throw new Error("Resolved private IP blocked");
+    }
+    // Prefer IPv4 records first for broad compatibility, strictly pinning ONLY verified IPs
+    sorted = [...records].sort((a, b) => (a.family || 4) - (b.family || 4));
+    if (!isCustomDnsForTest) {
+      if (dnsCache.size >= 250) {
+        const oldest = dnsCache.keys().next().value;
+        if (oldest) dnsCache.delete(oldest);
+      }
+      dnsCache.set(host, { records: sorted, exp: now + DNS_CACHE_TTL_MS });
+    }
   }
-
-  // Prefer IPv4 records first for broad compatibility, strictly pinning ONLY verified IPs
-  const sorted = [...records].sort((a, b) => (a.family || 4) - (b.family || 4));
   return { url: u, origin: u.origin, resolvedIps: sorted };
 }
 
@@ -170,6 +193,7 @@ function pinnedHttpsRequest(parsedUrl, resolvedIps, options = {}) {
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: options.method || "GET",
         headers: options.headers || {},
+        agent: isCustomDnsForTest ? undefined : keepAliveAgent,
         servername: sniHost,
         signal: options.signal,
         lookup(_hostname, lookupOpts, cb) {

@@ -56,38 +56,167 @@ img { display: block; max-width: 100%; }
 .muted { color: var(--text-muted); }
 .mono-sm { font-family: var(--font-mono); font-size: 0.78rem; }
 
-/* Boot Splash */
+/* Pro Cinema Entrance Stage */
 .boot-splash {
   position: fixed;
   inset: 0;
   z-index: 160;
-  background: var(--bg);
+  background: #06070c;
   display: grid;
   place-items: center;
-  transition: opacity 0.35s ease, visibility 0.35s ease;
+  overflow: hidden;
+  transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.45s ease;
 }
 .boot-splash.done {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
 }
+.boot-splash.done .splash-inner {
+  transform: scale(1.04);
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.splash-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.splash-aurora {
+  position: absolute;
+  inset: -25%;
+  background:
+    radial-gradient(ellipse 48% 42% at 24% 28%, rgba(255, 107, 43, 0.22), transparent 68%),
+    radial-gradient(ellipse 46% 42% at 76% 72%, rgba(92, 128, 255, 0.16), transparent 68%),
+    radial-gradient(circle at 50% 50%, rgba(245, 185, 66, 0.10), transparent 55%);
+  filter: blur(28px);
+  animation: splashAuroraDrift 9s ease-in-out infinite alternate;
+}
+@keyframes splashAuroraDrift {
+  0% { transform: translate3d(-2%, -1%, 0) scale(1); }
+  100% { transform: translate3d(2%, 2%, 0) scale(1.07); }
+}
+.splash-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 56px 56px;
+  -webkit-mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 15%, transparent 90%);
+  mask-image: radial-gradient(ellipse 75% 70% at 50% 50%, #000 15%, transparent 90%);
+}
+.splash-reel-wall {
+  position: absolute;
+  top: -8%;
+  bottom: -8%;
+  width: clamp(130px, 16vw, 230px);
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  opacity: 0.22;
+  filter: saturate(1.1) contrast(1.05);
+}
+.splash-reel-wall img {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+}
+.splash-reel-left {
+  left: clamp(1rem, 4vw, 4.5rem);
+  transform: rotate(-6deg);
+  animation: splashReelUp 14s linear infinite alternate;
+}
+.splash-reel-right {
+  right: clamp(1rem, 4vw, 4.5rem);
+  transform: rotate(6deg);
+  animation: splashReelDown 14s linear infinite alternate;
+}
+@keyframes splashReelUp {
+  0% { transform: rotate(-6deg) translateY(0); }
+  100% { transform: rotate(-6deg) translateY(-6%); }
+}
+@keyframes splashReelDown {
+  0% { transform: rotate(6deg) translateY(-6%); }
+  100% { transform: rotate(6deg) translateY(0); }
+}
+.splash-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 50%, transparent 22%, rgba(6, 7, 12, 0.78) 68%, #06070c 100%);
+}
 .splash-inner {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.78rem;
+  padding: 2rem 2.2rem;
+  border-radius: 24px;
+  background: radial-gradient(circle at 50% 35%, rgba(20, 24, 38, 0.65), rgba(10, 12, 20, 0.45));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65), 0 0 60px rgba(255, 107, 43, 0.08);
+  animation: splashEnter 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes splashEnter {
+  from { opacity: 0; transform: translateY(12px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.splash-kicker {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--gold);
+  padding: 0.24rem 0.75rem;
+  border-radius: 999px;
+  background: rgba(245, 185, 66, 0.1);
+  border: 1px solid rgba(245, 185, 66, 0.24);
 }
 .splash-mark {
-  animation: splashFloat 1.5s ease-in-out infinite alternate;
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: grid;
+  place-items: center;
+  animation: splashFloat 2.2s ease-in-out infinite alternate;
+}
+.splash-orbit {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.splash-orbit-outer {
+  inset: 0;
+  border: 1.5px solid rgba(255, 107, 43, 0.25);
+  border-top-color: var(--accent);
+  border-right-color: rgba(245, 185, 66, 0.75);
+  animation: splashSpin 2.8s linear infinite;
+}
+.splash-orbit-inner {
+  inset: 7px;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  animation: splashSpinRev 6s linear infinite;
+}
+@keyframes splashSpin {
+  to { transform: rotate(360deg); }
+}
+@keyframes splashSpinRev {
+  to { transform: rotate(-360deg); }
 }
 .splash-face-reel {
-  width: 88px;
-  height: 88px;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
   overflow: hidden;
-  background: transparent;
-  border: 0;
-  -webkit-mask-image: radial-gradient(ellipse 68% 68% at 50% 48%, #000 50%, rgba(0, 0, 0, 0.4) 76%, transparent 100%);
-  mask-image: radial-gradient(ellipse 68% 68% at 50% 48%, #000 50%, rgba(0, 0, 0, 0.4) 76%, transparent 100%);
+  background: #0d1018;
+  border: 2px solid rgba(255, 107, 43, 0.45);
+  box-shadow: 0 0 28px rgba(255, 107, 43, 0.28);
 }
 .splash-face-img {
   width: 100%;
@@ -96,35 +225,64 @@ img { display: block; max-width: 100%; }
   object-position: center center;
 }
 @keyframes splashFloat {
-  from { transform: translateY(2px) scale(0.97); opacity: 0.88; }
-  to { transform: translateY(-2px) scale(1); opacity: 1; }
+  from { transform: translateY(2px) scale(0.98); }
+  to { transform: translateY(-3px) scale(1.02); }
 }
 .splash-wordmark {
   font-family: var(--font-display);
   font-weight: 800;
-  letter-spacing: 0.24em;
-  font-size: 1.15rem;
+  letter-spacing: 0.3em;
+  padding-left: 0.3em;
+  font-size: 1.48rem;
+  color: #fff;
+  text-shadow: 0 4px 20px rgba(255, 107, 43, 0.25);
 }
 .splash-wordmark span { color: var(--accent); }
 .splash-sub {
   font-size: 0.76rem;
   color: var(--text-dim);
-  letter-spacing: 0.08em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 .splash-track {
-  width: 170px;
-  height: 3px;
+  position: relative;
+  width: 220px;
+  height: 4px;
   background: rgba(255, 255, 255, 0.08);
   border-radius: 999px;
   overflow: hidden;
   margin-top: 0.25rem;
 }
 .splash-fill {
-  width: 24%;
+  position: relative;
+  width: 28%;
   height: 100%;
-  background: linear-gradient(90deg, var(--accent), var(--gold));
-  transition: width 0.24s ease;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--gold), var(--accent));
+  background-size: 200% 100%;
+  animation: splashBarFlow 1.4s linear infinite;
+  transition: width 0.28s ease;
+}
+@keyframes splashBarFlow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+.splash-status {
+  font-size: 0.72rem;
+  color: rgba(255, 255, 255, 0.48);
+  letter-spacing: 0.04em;
+}
+@media (max-width: 720px) {
+  .splash-reel-wall {
+    width: 96px;
+    opacity: 0.14;
+  }
+  .splash-reel-left { left: -18px; }
+  .splash-reel-right { right: -18px; }
+  .splash-inner {
+    margin: 0 1rem;
+    padding: 1.65rem 1.5rem;
+  }
 }
 
 /* App Frame: Left Cinema Rail + Fluid Workspace */
@@ -1758,25 +1916,51 @@ img { display: block; max-width: 100%; }
   align-items: center;
   justify-content: center;
   padding: 1rem;
-  background: rgba(7, 9, 13, 0.84);
-  backdrop-filter: blur(8px);
+  background: rgba(6, 7, 12, 0.88);
+  backdrop-filter: blur(12px);
+  overflow: hidden;
 }
 .turnstile-gate.hidden {
   display: none;
 }
+.ts-gate-glow {
+  position: absolute;
+  width: 560px;
+  height: 560px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 107, 43, 0.16), rgba(92, 128, 255, 0.08) 48%, transparent 72%);
+  filter: blur(24px);
+  pointer-events: none;
+}
 .ts-gate-card {
-  width: min(380px, 100%);
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 1.5rem 1.35rem;
+  position: relative;
+  z-index: 1;
+  width: min(400px, 100%);
+  background: linear-gradient(180deg, rgba(22, 26, 40, 0.94), rgba(14, 17, 26, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 20px;
+  padding: 1.7rem 1.45rem;
   text-align: center;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.72), 0 0 42px rgba(255, 107, 43, 0.09);
+}
+.ts-gate-badge {
+  display: inline-block;
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--gold);
+  background: rgba(245, 185, 66, 0.12);
+  border: 1px solid rgba(245, 185, 66, 0.25);
+  border-radius: 999px;
+  padding: 0.22rem 0.68rem;
+  margin-bottom: 0.6rem;
 }
 .ts-gate-brand {
-  font-size: 1.15rem;
+  font-family: var(--font-display);
+  font-size: 1.28rem;
   font-weight: 800;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.18em;
   color: var(--text);
   margin-bottom: 0.45rem;
 }
@@ -1791,12 +1975,22 @@ img { display: block; max-width: 100%; }
 .ts-gate-desc {
   font-size: 0.84rem;
   color: var(--text-dim);
-  margin: 0 0 1rem;
+  margin: 0 0 1.05rem;
 }
 .ts-widget-host {
-  min-height: 68px;
+  position: relative;
+  min-height: 70px;
   display: flex;
   align-items: center;
   justify-content: center;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed rgba(255, 255, 255, 0.08);
   margin-bottom: 0.75rem;
+}
+.ts-widget-host:empty::before {
+  content: "Initializing Turnstile challenge...";
+  font-size: 0.76rem;
+  color: rgba(255, 255, 255, 0.55);
+  letter-spacing: 0.04em;
 }
