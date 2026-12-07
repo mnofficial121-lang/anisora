@@ -14,6 +14,7 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AniSora — Cinema Streaming</title>
+  <link rel="preload" as="image" href="/assets/cinema-stage.webp" type="image/webp" fetchpriority="high" />
   <link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin />
   <link rel="dns-prefetch" href="https://challenges.cloudflare.com" />
   <link rel="stylesheet" href="/styles.css" />
@@ -22,28 +23,43 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <link rel="modulepreload" href="/js/player.js" />
 </head>
 <body data-ts-sitekey="__ANISORA_TS_SITEKEY__">
-  <!-- Branded Cinema Premiere Intro -->
+  <!-- Extreme Anime Cinema Opening Entrance -->
   <div id="boot-splash" class="boot-splash" aria-hidden="true">
     <div class="splash-backdrop" aria-hidden="true">
+      <img class="splash-keyart" src="/assets/cinema-stage.webp" alt="" decoding="async" fetchpriority="high" />
       <div class="splash-aurora"></div>
-      <div class="splash-grid"></div>
-      <div class="splash-reel-wall splash-reel-left">
-        <img src="/assets/faces/face-1.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-2.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-3.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-1.png" alt="" decoding="async" />
+      <div class="splash-speedlines"></div>
+      <div class="splash-kanji-bg">アニソラ <span>異世界劇場</span></div>
+      <div class="splash-slash"></div>
+      <div class="splash-petals">
+        <span class="petal p1"></span>
+        <span class="petal p2"></span>
+        <span class="petal p3"></span>
+        <span class="petal p4"></span>
+        <span class="petal p5"></span>
+        <span class="petal p6"></span>
       </div>
-      <div class="splash-reel-wall splash-reel-right">
-        <img src="/assets/faces/face-4.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-5.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-6.png" alt="" decoding="async" />
-        <img src="/assets/faces/face-4.png" alt="" decoding="async" />
+      <div class="splash-manga-strip">
+        <div class="manga-panel mp-1"><img src="/assets/faces/face-2.png" alt="" decoding="async" /></div>
+        <div class="manga-panel mp-2"><img src="/assets/faces/face-3.png" alt="" decoding="async" /></div>
+        <div class="manga-panel mp-3"><img src="/assets/faces/face-5.png" alt="" decoding="async" /></div>
+        <div class="manga-panel mp-4"><img src="/assets/faces/face-6.png" alt="" decoding="async" /></div>
+        <div class="manga-panel mp-5"><img src="/assets/faces/face-8.png" alt="" decoding="async" /></div>
       </div>
       <div class="splash-vignette"></div>
+      <div class="splash-letterbox-top"></div>
+      <div class="splash-letterbox-bot"></div>
     </div>
     <div class="splash-inner">
-      <div class="splash-kicker">Anime Cinema Premiere</div>
+      <div class="splash-kicker">&#31532;&#19968;&#24149; &middot; ANIME PREMIERE</div>
       <div class="splash-mark">
+        <svg class="splash-sigil-svg" viewBox="0 0 160 160" aria-hidden="true">
+          <circle cx="80" cy="80" r="74" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="6 6" />
+          <circle cx="80" cy="80" r="62" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="22 8 4 8" />
+          <polygon points="80,10 140,45 140,115 80,150 20,115 20,45" fill="none" stroke="currentColor" stroke-width="0.9" opacity="0.55" />
+          <polygon points="80,150 140,45 20,45" fill="none" stroke="currentColor" stroke-width="0.8" opacity="0.35" />
+          <polygon points="80,10 140,115 20,115" fill="none" stroke="currentColor" stroke-width="0.8" opacity="0.35" />
+        </svg>
         <span class="splash-orbit splash-orbit-outer"></span>
         <span class="splash-orbit splash-orbit-inner"></span>
         <div class="splash-face-reel">
@@ -51,10 +67,11 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
         </div>
       </div>
       <div class="splash-wordmark">ANI<span>SORA</span></div>
-      <div class="splash-sub">Curated HD Anime Cinema</div>
+      <div class="splash-sub">&#30064;&#19990;&#30028;&#12450;&#12491;&#12513;&#12471;&#12450;&#12479;&#12540; &middot; STREAM VAULT</div>
       <div class="splash-track"><div id="splash-progress" class="splash-fill"></div></div>
-      <div class="splash-status">Connecting secure theater session...</div>
+      <div class="splash-status">Opening theater projection &amp; HD vault...</div>
     </div>
+    <button type="button" id="splash-skip" class="splash-skip" aria-label="Skip intro">Skip Intro &#9656;</button>
   </div>
 
   <div id="lights-overlay" class="lights-overlay hidden"></div>
@@ -232,6 +249,7 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   </nav>
 
   <div id="turnstile-gate" class="turnstile-gate hidden" role="dialog" aria-modal="true" aria-labelledby="ts-gate-title">
+    <img class="ts-gate-bg" src="/assets/cinema-stage.webp" alt="" decoding="async" />
     <div class="ts-gate-glow" aria-hidden="true"></div>
     <div class="ts-gate-card">
       <div class="ts-gate-badge">Security Shield</div>

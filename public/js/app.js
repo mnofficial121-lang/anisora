@@ -124,12 +124,15 @@ function setSplashProgress(pct) {
   if (splashProgress) splashProgress.style.width = `${pct}%`;
 }
 
+let splashDone = false;
 function dismissSplash() {
-  if (!bootSplash) return;
+  if (!bootSplash || splashDone) return;
+  splashDone = true;
   setSplashProgress(100);
   bootSplash.classList.add("done");
-  setTimeout(() => bootSplash.remove(), 400);
+  setTimeout(() => bootSplash.remove(), 520);
 }
+document.getElementById("splash-skip")?.addEventListener("click", dismissSplash);
 
 document.addEventListener(
   "error",
@@ -1668,6 +1671,11 @@ document.getElementById("btn-random-mobile")?.addEventListener("click", jumpRand
 window.addEventListener("popstate", route);
 
 (async function init() {
+  let hadSession = false;
+  try {
+    hadSession = Boolean(sessionStorage.getItem("anisora_sess_v2"));
+  } catch {}
+  const minIntroPromise = hadSession ? Promise.resolve() : new Promise((r) => setTimeout(r, 1250));
   setSplashProgress(35);
   updateWatchlistBadge();
   startHeaderFaceReel();
@@ -1678,6 +1686,6 @@ window.addEventListener("popstate", route);
   } catch {
     // Route attempts recovery
   }
+  await Promise.all([route(), minIntroPromise]);
   dismissSplash();
-  await route();
 })();
