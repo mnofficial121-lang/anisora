@@ -13,6 +13,7 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="clckd" content="8895f4c7ca6b3268dbfecd910ea0ac27" />
   <title>AniSora — Cinema Streaming</title>
   <link rel="preload" as="image" href="/assets/cinema-stage.webp" type="image/webp" fetchpriority="high" />
   <link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin />
