@@ -705,7 +705,7 @@ app.post("/api/playback/options", async (req, res) => {
           hindiTimer = setTimeout(() => {
             hindiAc.abort();
             resolve(null);
-          }, 3800);
+          }, 7500);
         }),
       ]).finally(() => {
         if (hindiTimer) clearTimeout(hindiTimer);

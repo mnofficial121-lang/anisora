@@ -23,8 +23,8 @@ import {
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js";
-import { AnimePlayer } from "./player.js";
+} from "./api.js?v=20261217h";
+import { AnimePlayer } from "./player.js?v=20261217h";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");

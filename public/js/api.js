@@ -226,20 +226,22 @@ export async function initSession(force = false, failedCsrf = null) {
     ) {
       const ts = String(Date.now());
       const reqId = randomReqId();
-      const renewRes = await fetch("/api/session/renew", {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: {
-          "X-Session-Csrf": sessionState.csrfToken,
-          "X-Req-Ts": ts,
-          "X-Req-Id": reqId,
-        },
-      });
-      if (renewRes.ok) {
-        saveSessionCache(await renewRes.json());
-        return sessionState;
-      }
+      try {
+        const renewRes = await fetch("/api/session/renew", {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "X-Session-Csrf": sessionState.csrfToken,
+            "X-Req-Ts": ts,
+            "X-Req-Id": reqId,
+          },
+        });
+        if (renewRes.ok) {
+          saveSessionCache(await renewRes.json());
+          return sessionState;
+        }
+      } catch {}
       saveSessionCache(null);
     }
 
@@ -291,14 +293,23 @@ async function signedFetch(method, url, bodyStr = "", signal = undefined, retrie
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(url, {
-    method,
-    credentials: "same-origin",
-    cache: "no-store",
-    headers,
-    signal,
-    body: method === "POST" ? bodyStr : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers,
+      signal,
+      body: method === "POST" ? bodyStr : undefined,
+    });
+  } catch (err) {
+    if (err?.name !== "AbortError" && !retried && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 250));
+      return signedFetch(method, url, bodyStr, signal, true);
+    }
+    throw err;
+  }
 
   const data = await res.json().catch(() => ({}));
   const isProofDesync =
