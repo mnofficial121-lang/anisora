@@ -15,10 +15,11 @@ const RAVOK_BASE_URL = "https://ravok.buzz";
 const MAX_HTML_BYTES = 1 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 150;
 
-const searchCache = new Map(); // queryKey -> { exp, items }
-const seriesCache = new Map(); // seriesSlug -> { exp, seasons: [{ season, minEp, maxEp, isSub }] }
-const epMatchCache = new Map(); // cacheKey -> { exp, match }
+const searchCache = new Map(); // queryKey -> { exp, val }
+const seriesCache = new Map(); // seriesSlug -> { exp, val }
+const epMatchCache = new Map(); // cacheKey -> { exp, val: { match, diag } }
 const inflightLookups = new Map();
+const hindiCookies = new Map(); // cookieName -> value for Cloudflare/session continuity
 
 let hindiResolverForTest = null;
 export function setHindiResolverForTest(fn) {
@@ -109,16 +110,18 @@ export function extractFranchiseAndSeason(rawTitle) {
   };
 }
 
-function scoreCandidate(cand, queries, preferMovie) {
+export function scoreCandidate(cand, queries, preferMovie) {
   const candNorm = normalizeText(cand.title);
   if (!candNorm) return -1;
+  const candCompact = candNorm.replace(/\s+/g, "");
   const candWords = new Set(candNorm.split(" ").filter(Boolean));
 
   let best = 0;
   for (const q of queries) {
     const qNorm = normalizeText(q);
     if (!qNorm) continue;
-    if (candNorm === qNorm) {
+    const qCompact = qNorm.replace(/\s+/g, "");
+    if (candNorm === qNorm || (qCompact && candCompact === qCompact)) {
       best = Math.max(best, 100);
       continue;
     }
@@ -135,6 +138,29 @@ function scoreCandidate(cand, queries, preferMovie) {
   return best;
 }
 
+function ingestHindiCookies(res) {
+  const raw =
+    typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : [res.headers.get("set-cookie")].filter(Boolean);
+  for (const entry of raw) {
+    const first = String(entry || "").split(";")[0];
+    const eq = first.indexOf("=");
+    if (eq > 0) {
+      if (hindiCookies.size >= 24) {
+        const oldest = hindiCookies.keys().next().value;
+        if (oldest) hindiCookies.delete(oldest);
+      }
+      hindiCookies.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim());
+    }
+  }
+}
+
+function formatHindiCookieHeader() {
+  if (!hindiCookies.size) return "";
+  return [...hindiCookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
 async function fetchHindiHostText(
   url,
   allowedHosts,
@@ -148,31 +174,61 @@ async function fetchHindiHostText(
       ? AbortSignal.any([timeoutSignal, signal])
       : timeoutSignal;
 
+  const isIndexHost = allowedHosts === ALLOWED_HINDI_INDEX_HOSTS;
+  const cookieHdr = isIndexHost ? formatHindiCookieHeader() : "";
   const { res } = await safeFetch(
     url,
     {
       headers: {
         "User-Agent": DEFAULT_USER_AGENT,
-        Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        ...(cookieHdr ? { Cookie: cookieHdr } : {}),
         ...extraHeaders,
       },
       signal: reqSignal,
     },
-    { allowedHosts, maxRedirectHops: 1, redirectAllowedHosts: allowedHosts }
+    { allowedHosts, maxRedirectHops: 2, redirectAllowedHosts: allowedHosts }
   );
+  if (isIndexHost) ingestHindiCookies(res);
+
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
-    return { ok: false, status: res.status, text: "" };
+    const diag =
+      res.status === 403 || res.status === 503 || res.status === 429
+        ? `upstream_http_${res.status}`
+        : `upstream_error_${res.status}`;
+    return {
+      ok: false,
+      status: res.status,
+      blocked: res.status === 403 || res.status === 503 || res.status === 429,
+      diag,
+      text: "",
+    };
   }
-  const buf = await readBodyLimited(res, MAX_HTML_BYTES);
-  return { ok: true, status: res.status, text: buf.toString("utf8") };
+  const text = (await readBodyLimited(res, MAX_HTML_BYTES)).toString("utf8");
+  if (
+    /<title>\s*(?:just a moment|attention required)/i.test(text) ||
+    text.includes("_cf_chl_opt") ||
+    text.includes("cf-browser-verification")
+  ) {
+    return {
+      ok: false,
+      status: res.status,
+      blocked: true,
+      diag: "upstream_challenge",
+      text: "",
+    };
+  }
+  return { ok: true, status: res.status, blocked: false, diag: "ok", text };
 }
 
 async function searchAnimeSalt(query, signal = null) {
   const key = normalizeText(query);
-  if (!key) return [];
+  if (!key) return { items: [], diag: "no_search_match", blocked: false };
   const cached = getBoundedCache(searchCache, key);
-  if (cached) return cached.val;
+  if (cached) return { items: cached.val, diag: "ok", blocked: false };
 
   const r = await fetchHindiHostText(
     `${HINDI_BASE_URL}/?s=${encodeURIComponent(query)}`,
@@ -181,7 +237,9 @@ async function searchAnimeSalt(query, signal = null) {
     5000,
     signal
   );
-  if (!r.ok) return [];
+  if (!r.ok) {
+    return { items: [], diag: r.diag, blocked: r.blocked };
+  }
 
   const $ = cheerio.load(r.text);
   const items = [];
@@ -197,7 +255,7 @@ async function searchAnimeSalt(query, signal = null) {
   });
 
   setBoundedCache(searchCache, key, items, 10 * 60_000);
-  return items;
+  return { items, diag: items.length ? "ok" : "no_search_match", blocked: false };
 }
 
 async function getSeriesSeasons(seriesSlug, signal = null) {
@@ -235,7 +293,7 @@ async function getSeriesSeasons(seriesSlug, signal = null) {
 
 function parseEpisodeHindiEmbed(html) {
   const ravokHash = html.match(/https?:\/\/ravok\.buzz\/video\/([A-Za-z0-9]+)/)?.[1] || null;
-  if (!ravokHash) return null;
+  if (!ravokHash) return { match: null, diag: "no_embed" };
 
   const plyrRaw = html.match(/player\.php\?data=([A-Za-z0-9+/=_%-]+)/)?.[1];
   let hasHindi = false;
@@ -255,8 +313,8 @@ function parseEpisodeHindiEmbed(html) {
   }
 
   // Only expose the HIN source when Hindi is confirmed present in player.php metadata
-  if (!hasHindi) return null;
-  return { provider: "ravok", ravokHash, languages };
+  if (!hasHindi) return { match: null, diag: "no_hindi_track" };
+  return { match: { provider: "ravok", ravokHash, languages }, diag: "ok" };
 }
 
 /**
@@ -271,20 +329,31 @@ export async function findHindiOptionForEpisode({
   epNum = "1",
   slug = "",
   signal = null,
+  onDiag = null,
 }) {
   if (process.env.ENABLE_HINDI_AUDIO === "0") {
+    onDiag?.("disabled");
     return null;
   }
   if (IS_TEST_ENV) {
-    return hindiResolverForTest
-      ? hindiResolverForTest({ title, jpTitle, altNames, mediaType, epNum, slug })
+    const out = hindiResolverForTest
+      ? await hindiResolverForTest({ title, jpTitle, altNames, mediaType, epNum, slug })
       : null;
+    onDiag?.(out?.ravokHash ? "ok" : "no_search_match");
+    return out;
   }
 
   const cacheKey = `${slug}|${epNum}|${title}`;
   const cached = getBoundedCache(epMatchCache, cacheKey);
-  if (cached) return cached.val;
-  if (inflightLookups.has(cacheKey)) return inflightLookups.get(cacheKey);
+  if (cached) {
+    onDiag?.(cached.val?.diag || (cached.val?.match ? "ok" : "no_search_match"));
+    return cached.val?.match ?? null;
+  }
+  if (inflightLookups.has(cacheKey)) {
+    const res = await inflightLookups.get(cacheKey);
+    onDiag?.(res?.diag || (res?.match ? "ok" : "no_search_match"));
+    return res?.match ?? null;
+  }
 
   const job = (async () => {
     try {
@@ -294,14 +363,16 @@ export async function findHindiOptionForEpisode({
       const searchQueries = [
         ...new Set([fullTitle, baseTitle, colonHead, jpTitle].filter((q) => q && q.length >= 2)),
       ].slice(0, 4);
-      if (!searchQueries.length) return null;
+      if (!searchQueries.length) return { match: null, diag: "no_search_match", transient: false };
 
       let candidates = [];
+      let lastSearchBlockDiag = null;
       for (const q of searchQueries) {
-        if (signal?.aborted) return null;
-        const hits = await searchAnimeSalt(q, signal);
-        candidates.push(...hits);
-        if (hits.length > 0 && q === fullTitle && baseTitle === fullTitle) break;
+        if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
+        const res = await searchAnimeSalt(q, signal);
+        candidates.push(...res.items);
+        if (res.blocked && !res.items.length) lastSearchBlockDiag = res.diag;
+        if (res.items.length > 0 && q === fullTitle && baseTitle === fullTitle) break;
       }
 
       const unique = new Map();
@@ -319,15 +390,20 @@ export async function findHindiOptionForEpisode({
 
       const best = ranked[0];
       if (!best) {
-        setBoundedCache(epMatchCache, cacheKey, null, 3 * 60_000);
-        return null;
+        if (lastSearchBlockDiag) {
+          return { match: null, diag: lastSearchBlockDiag, transient: true };
+        }
+        setBoundedCache(epMatchCache, cacheKey, { match: null, diag: "no_search_match" }, 3 * 60_000);
+        return { match: null, diag: "no_search_match", transient: false };
       }
 
       let found = null;
+      let epDiag = "no_ep_page";
+      let epBlocked = false;
       const num = Number.parseInt(String(epNum || "1"), 10) || 1;
 
       if (best.isMovie) {
-        if (signal?.aborted) return null;
+        if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
         const page = await fetchHindiHostText(
           `${HINDI_BASE_URL}/movies/${encodeURIComponent(best.slug)}/`,
           ALLOWED_HINDI_INDEX_HOSTS,
@@ -335,11 +411,18 @@ export async function findHindiOptionForEpisode({
           5000,
           signal
         );
-        if (page.ok) found = parseEpisodeHindiEmbed(page.text);
+        if (page.ok) {
+          const parsed = parseEpisodeHindiEmbed(page.text);
+          found = parsed.match;
+          epDiag = parsed.diag;
+        } else if (page.blocked) {
+          epBlocked = true;
+          epDiag = page.diag;
+        }
       } else {
         const trySeasons = [season];
         if (num > 32 || season > 1) {
-          if (signal?.aborted) return null;
+          if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
           const seasons = await getSeriesSeasons(best.slug, signal);
           const matchingRange = seasons.find((s) => !s.isSubOnly && num >= s.minEp && num <= s.maxEp);
           if (matchingRange && !trySeasons.includes(matchingRange.season)) {
@@ -349,7 +432,7 @@ export async function findHindiOptionForEpisode({
         }
 
         for (const sNum of trySeasons.slice(0, 2)) {
-          if (signal?.aborted) return null;
+          if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
           const epPageUrl = `${HINDI_BASE_URL}/episode/${encodeURIComponent(best.slug)}-${sNum}x${num}/`;
           const page = await fetchHindiHostText(
             epPageUrl,
@@ -359,23 +442,43 @@ export async function findHindiOptionForEpisode({
             signal
           );
           if (page.ok) {
-            found = parseEpisodeHindiEmbed(page.text);
-            if (found) break;
+            const parsed = parseEpisodeHindiEmbed(page.text);
+            epDiag = parsed.diag;
+            if (parsed.match) {
+              found = parsed.match;
+              break;
+            }
+          } else if (page.blocked) {
+            epBlocked = true;
+            epDiag = page.diag;
           }
         }
       }
 
-      setBoundedCache(epMatchCache, cacheKey, found, found ? 10 * 60_000 : 3 * 60_000);
-      return found;
+      if (!epBlocked) {
+        setBoundedCache(
+          epMatchCache,
+          cacheKey,
+          { match: found, diag: epDiag },
+          found ? 10 * 60_000 : 3 * 60_000
+        );
+      }
+      return { match: found, diag: epDiag, transient: epBlocked };
     } catch {
-      return null;
+      return {
+        match: null,
+        diag: signal?.aborted ? "timeout" : "upstream_error",
+        transient: true,
+      };
     } finally {
       inflightLookups.delete(cacheKey);
     }
   })();
 
   inflightLookups.set(cacheKey, job);
-  return job;
+  const res = await job;
+  onDiag?.(res?.diag || (res?.match ? "ok" : "no_search_match"));
+  return res?.match ?? null;
 }
 
 /**

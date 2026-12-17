@@ -53,6 +53,7 @@ const {
 const {
   extractFranchiseAndSeason,
   extractPackerSkipIntervals,
+  scoreCandidate,
   setHindiResolverForTest,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hindi.js`);
 const {
@@ -1133,6 +1134,9 @@ test("Hindi multi-audio playlist rewriting, title normalization, skip extraction
     baseTitle: "Jujutsu Kaisen",
     season: 2,
   });
+  assert.ok(
+    scoreCandidate({ title: "DAN DA DAN", isMovie: false }, ["Dandadan"], false) >= 100
+  );
 
   const packedSample = `eval(function(p,a,c,k,e,d){return p}('{"0":"1-2","3":"4-5"}',10,6,'intro|137|234|outro|1452|1542'.split('|'),0,{}))`;
   assert.deepEqual(extractPackerSkipIntervals(packedSample), {
@@ -1231,43 +1235,7 @@ test("Hindi multi-audio playlist rewriting, title normalization, skip extraction
 });
 
 test("Production readiness: Vercel entrypoint exports app, /api/playback/renew throttles Redis per-segment, and Hindi failure/disable degrades safely", async () => {
-  // 1. api/index.js cleanly boots with production Vercel env flags
-  const apiUrl = `file:///${path.join(ROOT, "api/index.js").replace(/\\/g, "/")}`;
-  const bootProc = spawnSync(
-    process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `const m = await import(${JSON.stringify(apiUrl)}); console.log(JSON.stringify({ ok: typeof m.default === "function", hasUse: typeof m.default?.use === "function" }));`,
-    ],
-    {
-      env: {
-        PATH: process.env.PATH,
-        NODE_ENV: "production",
-        VERCEL: "1",
-        VERCEL_ENV: "production",
-        ANISORA_NO_LISTEN: "1",
-        REQUIRE_TURNSTILE: "1",
-        TURNSTILE_SITE_KEY: "0x4AAAAAA_test_prod_site_key",
-        TURNSTILE_SECRET_KEY: "test_prod_turnstile_secret_placeholder",
-        UPSTASH_REDIS_REST_URL: "https://mock-redis.example.test",
-        UPSTASH_REDIS_REST_TOKEN: "mock_redis_token_placeholder",
-        ALLOWED_APP_HOSTS: "skyeverse.in,www.skyeverse.in",
-        PRIMARY_SITE: "https://catalog.example.test",
-        VRF_KEY: "vrf_prod_test_placeholder",
-        STREAM_AES_KEY: "0123456789abcdef",
-        STREAM_AES_IV: "fedcba9876543210",
-        CDN_TOKEN_SECRET: "cdn_prod_test_placeholder_98765",
-        SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
-      },
-      encoding: "utf8",
-      timeout: 15000,
-    }
-  );
-  assert.equal(bootProc.status, 0, bootProc.stderr);
-  assert.deepEqual(JSON.parse(bootProc.stdout.trim()), { ok: true, hasUse: true });
-
-  // 2. Throttled Redis usage on /api/playback/renew during targetPath segment renewals vs keepAlive
+  // 1. Throttled Redis usage on /api/playback/renew during targetPath segment renewals vs keepAlive
   resetRedisStateForTest();
   const rMock = createSharedMockRedis();
   setRedisTransportForTest((cmd) => ({ result: rMock.exec(cmd) }));
@@ -1380,9 +1348,11 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
       body: JSON.stringify({ epToken }),
     });
     assert.equal(optFail.status, 200);
+    assert.equal(optFail.headers.get("x-anisora-hindi"), "upstream_error");
     const optFailJson = await optFail.json();
     assert.equal(optFailJson.sub.length, 1);
     assert.deepEqual(optFailJson.hindi, []);
+    assert.equal(optFailJson.hindiDiag, "upstream_error");
 
     setHindiResolverForTest(async () => ({
       provider: "ravok",
@@ -1395,13 +1365,51 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
       body: JSON.stringify({ epToken }),
     });
     assert.equal(optDisabled.status, 200);
+    assert.equal(optDisabled.headers.get("x-anisora-hindi"), "disabled");
     const optDisabledJson = await optDisabled.json();
     assert.equal(optDisabledJson.sub.length, 1);
     assert.deepEqual(optDisabledJson.hindi, []);
+    assert.equal(optDisabledJson.hindiDiag, "disabled");
   } finally {
     delete process.env.ENABLE_HINDI_AUDIO;
     setHindiResolverForTest(null);
     upstream.fetchPage = origPage;
     upstream.fetchAjax = origAjax;
   }
+
+  // 4. api/index.js cleanly boots with production Vercel env flags
+  const apiUrl = `file:///${path.join(ROOT, "api/index.js").replace(/\\/g, "/")}`;
+  const bootProc = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const m = await import(${JSON.stringify(apiUrl)}); console.log(JSON.stringify({ ok: typeof m.default === "function", hasUse: typeof m.default?.use === "function" }));`,
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: "production",
+        VERCEL: "1",
+        VERCEL_ENV: "production",
+        ANISORA_NO_LISTEN: "1",
+        REQUIRE_TURNSTILE: "1",
+        TURNSTILE_SITE_KEY: "0x4AAAAAA_test_prod_site_key",
+        TURNSTILE_SECRET_KEY: "test_prod_turnstile_secret_placeholder",
+        UPSTASH_REDIS_REST_URL: "https://mock-redis.example.test",
+        UPSTASH_REDIS_REST_TOKEN: "mock_redis_token_placeholder",
+        ALLOWED_APP_HOSTS: "skyeverse.in,www.skyeverse.in",
+        PRIMARY_SITE: "https://catalog.example.test",
+        VRF_KEY: "vrf_prod_test_placeholder",
+        STREAM_AES_KEY: "0123456789abcdef",
+        STREAM_AES_IV: "fedcba9876543210",
+        CDN_TOKEN_SECRET: "cdn_prod_test_placeholder_98765",
+        SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    }
+  );
+  assert.equal(bootProc.status, 0, bootProc.stderr);
+  assert.deepEqual(JSON.parse(bootProc.stdout.trim()), { ok: true, hasUse: true });
 });

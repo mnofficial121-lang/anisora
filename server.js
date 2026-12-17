@@ -686,6 +686,7 @@ app.post("/api/playback/options", async (req, res) => {
 
     const hindiAc = new AbortController();
     let hindiTimer = null;
+    let hindiDiag = "unknown";
     const [json, hindiOpt] = await Promise.all([
       upstream.fetchAjax(
         `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
@@ -700,9 +701,16 @@ app.post("/api/playback/options", async (req, res) => {
           epNum: epData.epNum || "1",
           slug: epData.slug || "",
           signal: hindiAc.signal,
-        }).catch(() => null),
+          onDiag: (code) => {
+            if (code) hindiDiag = code;
+          },
+        }).catch(() => {
+          hindiDiag = "upstream_error";
+          return null;
+        }),
         new Promise((resolve) => {
           hindiTimer = setTimeout(() => {
+            hindiDiag = "timeout";
             hindiAc.abort();
             resolve(null);
           }, 7500);
@@ -753,10 +761,16 @@ app.post("/api/playback/options", async (req, res) => {
         ]
       : [];
 
+    const finalDiag = hindi.length ? "ok" : hindiDiag || "no_search_match";
+    if (finalDiag !== "ok") {
+      console.warn(`[hindi] ${epData.slug} ep=${epData.epNum || ""} status=${finalDiag}`);
+    }
+    res.setHeader("X-Anisora-Hindi", finalDiag);
     res.json({
       sub: sealGroup(groups.sub || []),
       dub: sealGroup(groups.dub || []),
       hindi,
+      hindiDiag: finalDiag,
     });
   } catch {
     res.status(502).json({ error: "Unable to load sources" });
