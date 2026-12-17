@@ -300,19 +300,25 @@ export function rewritePlaylistOpaque(
 
 async function fetchCdnResponse(targetUrl, referer, timeoutMs = 20000) {
   const signedTarget = signCdnUrl(targetUrl, 90);
-  const { res } = await safeFetch(
-    signedTarget,
-    {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Referer: referer,
-        Origin: new URL(referer).origin,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
+  const reqOpts = {
+    headers: {
+      "User-Agent": DEFAULT_USER_AGENT,
+      Referer: referer,
+      Origin: new URL(referer).origin,
     },
-    { maxRedirectHops: 0 }
-  );
-  return res;
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  const first = await safeFetch(signedTarget, reqOpts, { maxRedirectHops: 0 });
+  if (first.res.status === 403 || first.res.status === 503) {
+    await first.res.body?.cancel().catch(() => {});
+    const retry = await safeFetch(
+      signedTarget,
+      { ...reqOpts, signal: AbortSignal.timeout(timeoutMs) },
+      { maxRedirectHops: 0, preferHttp2: true }
+    );
+    return retry.res;
+  }
+  return first.res;
 }
 
 export function parseMediaPathToken(rawPath) {

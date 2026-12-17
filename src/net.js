@@ -1,6 +1,8 @@
 import dns from "node:dns/promises";
+import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 import { Readable } from "node:stream";
 import { recordSecurityEvent } from "./monitor.js";
 
@@ -267,10 +269,125 @@ export async function readBodyLimited(res, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
+/**
+ * Executes an HTTP/2 request pinned strictly to pre-verified resolvedIps.
+ */
+function pinnedHttp2Request(parsedUrl, resolvedIps, options = {}) {
+  return new Promise((resolve, reject) => {
+    const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
+    const rawHost = parsedUrl.hostname.toLowerCase();
+    const sniHost = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+    const target = resolvedIps.find((r) => r.family === 4) || resolvedIps[0];
+    let settled = false;
+    let client;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        client?.close();
+      } catch {}
+      reject(err);
+    };
+
+    try {
+      client = http2.connect(parsedUrl.origin, {
+        createConnection: () =>
+          tls.connect({
+            host: target.address,
+            port,
+            servername: sniHost,
+            ALPNProtocols: ["h2", "http/1.1"],
+          }),
+      });
+    } catch (err) {
+      return reject(err);
+    }
+
+    client.on("error", fail);
+
+    const h2Headers = {
+      ":method": String(options.method || "GET").toUpperCase(),
+      ":path": `${parsedUrl.pathname}${parsedUrl.search}`,
+    };
+    for (const [k, v] of Object.entries(options.headers || {})) {
+      if (v === undefined || k.startsWith(":")) continue;
+      const lk = k.toLowerCase();
+      if (lk === "connection" || lk === "host" || lk === "keep-alive" || lk === "transfer-encoding") continue;
+      h2Headers[lk] = String(v);
+    }
+
+    const req = client.request(h2Headers);
+    const sig = options.signal;
+    const onAbort = () => {
+      if (settled) {
+        try {
+          req.destroy(sig?.reason || new DOMException("The operation was aborted", "AbortError"));
+        } catch {}
+        try {
+          client.close();
+        } catch {}
+        return;
+      }
+      try {
+        req.close(http2.constants.NGHTTP2_CANCEL);
+      } catch {}
+      fail(sig?.reason || new DOMException("The operation was aborted", "AbortError"));
+    };
+    if (sig) {
+      if (sig.aborted) return onAbort();
+      sig.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req.on("error", (err) => {
+      sig?.removeEventListener("abort", onAbort);
+      fail(err);
+    });
+
+    req.on("close", () => {
+      sig?.removeEventListener("abort", onAbort);
+      try {
+        client.close();
+      } catch {}
+    });
+
+    req.on("response", (resHeaders) => {
+      if (settled) return;
+      settled = true;
+      const hdrs = new Headers();
+      for (const [k, v] of Object.entries(resHeaders)) {
+        if (v === undefined || k.startsWith(":")) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) hdrs.append(k, item);
+        } else {
+          hdrs.append(k, String(v));
+        }
+      }
+      const status = Number(resHeaders[":status"] || 502);
+      const body = status === 204 || status === 304 ? null : Readable.toWeb(req);
+      if (body === null) {
+        try {
+          req.close();
+        } catch {}
+        sig?.removeEventListener("abort", onAbort);
+        try {
+          client.close();
+        } catch {}
+      }
+      resolve(new Response(body, { status, headers: hdrs }));
+    });
+
+    if (options.body) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
 export async function safeFetch(
   rawUrl,
   options = {},
-  { allowedHosts = null, maxRedirectHops = 0, redirectAllowedHosts = null } = {}
+  { allowedHosts = null, maxRedirectHops = 0, redirectAllowedHosts = null, preferHttp2 = false } = {}
 ) {
   let currentUrl = rawUrl;
   let hops = 0;
@@ -280,7 +397,17 @@ export async function safeFetch(
       currentUrl,
       hops === 0 ? allowedHosts : redirectAllowedHosts
     );
-    const res = await pinnedHttpsRequest(parsedUrl, resolvedIps, options);
+    let res;
+    if (preferHttp2 && !isCustomDnsForTest) {
+      try {
+        res = await pinnedHttp2Request(parsedUrl, resolvedIps, options);
+      } catch (err) {
+        if (err?.name === "AbortError" || options.signal?.aborted) throw err;
+        res = await pinnedHttpsRequest(parsedUrl, resolvedIps, options);
+      }
+    } else {
+      res = await pinnedHttpsRequest(parsedUrl, resolvedIps, options);
+    }
 
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");

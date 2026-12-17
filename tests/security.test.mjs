@@ -51,6 +51,7 @@ const {
   validateSegmentPayload,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`);
 const {
+  deriveDirectSlugCandidates,
   extractFranchiseAndSeason,
   extractPackerSkipIntervals,
   scoreCandidate,
@@ -1136,6 +1137,17 @@ test("Hindi multi-audio playlist rewriting, title normalization, skip extraction
   });
   assert.ok(
     scoreCandidate({ title: "DAN DA DAN", isMovie: false }, ["Dandadan"], false) >= 100
+  );
+  assert.deepEqual(
+    deriveDirectSlugCandidates({ slug: "attack-on-titan-bgaoa", baseTitle: "Attack on Titan" }),
+    ["attack-on-titan"]
+  );
+  assert.deepEqual(
+    deriveDirectSlugCandidates({ slug: "dandadan-19319", baseTitle: "Dandadan" }),
+    ["dandadan", "dan-da-dan"]
+  );
+  await assert.rejects(() =>
+    safeFetch("https://127.0.0.1/private-h2", {}, { preferHttp2: true })
   );
 
   const packedSample = `eval(function(p,a,c,k,e,d){return p}('{"0":"1-2","3":"4-5"}',10,6,'intro|137|234|outro|1452|1542'.split('|'),0,{}))`;

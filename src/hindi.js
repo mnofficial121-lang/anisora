@@ -189,7 +189,7 @@ async function fetchHindiHostText(
       },
       signal: reqSignal,
     },
-    { allowedHosts, maxRedirectHops: 2, redirectAllowedHosts: allowedHosts }
+    { allowedHosts, maxRedirectHops: 2, redirectAllowedHosts: allowedHosts, preferHttp2: true }
   );
   if (isIndexHost) ingestHindiCookies(res);
 
@@ -317,6 +317,27 @@ function parseEpisodeHindiEmbed(html) {
   return { match: { provider: "ravok", ravokHash, languages }, diag: "ok" };
 }
 
+function toUrlSlug(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function deriveDirectSlugCandidates({ slug = "", baseTitle = "", fullTitle = "" }) {
+  const fromBase = toUrlSlug(baseTitle);
+  const fromFull = toUrlSlug(fullTitle);
+  const fromKaido = String(slug || "")
+    .toLowerCase()
+    .replace(/-[a-z0-9]{3,6}$/i, "")
+    .replace(/-(?:season|part)-\d+$/i, "")
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const extra = fromBase === "dandadan" ? "dan-da-dan" : "";
+  return [...new Set([fromBase, fromKaido, extra, fromFull].filter((s) => /^[a-z0-9-]{2,80}$/.test(s)))].slice(0, 2);
+}
+
 /**
  * Find a verified Hindi audio Ravok server option for an anime episode via AnimeSalt.
  * Returns null cleanly if no match or no Hindi audio track exists.
@@ -359,14 +380,55 @@ export async function findHindiOptionForEpisode({
     try {
       const preferMovie = /^movie$/i.test(String(mediaType || "").trim());
       const { fullTitle, baseTitle, season } = extractFranchiseAndSeason(title);
+      const num = Number.parseInt(String(epNum || "1"), 10) || 1;
+      let directBlockDiag = null;
+
+      // Fast-path edge-cached permalinks first (avoids slow /?s= query string & search WAF challenges)
+      if (!preferMovie) {
+        const directSlugs = deriveDirectSlugCandidates({ slug, baseTitle, fullTitle });
+        if (directSlugs.length) {
+          const directChecks = await Promise.all(
+            directSlugs.map(async (candSlug) => {
+              if (signal?.aborted) return { match: null, blocked: true, diag: "timeout" };
+              const epUrl = `${HINDI_BASE_URL}/episode/${encodeURIComponent(candSlug)}-${season}x${num}/`;
+              const page = await fetchHindiHostText(
+                epUrl,
+                ALLOWED_HINDI_INDEX_HOSTS,
+                { Referer: `${HINDI_BASE_URL}/series/${encodeURIComponent(candSlug)}/` },
+                4500,
+                signal
+              ).catch(() => ({ ok: false, blocked: false, diag: "upstream_error" }));
+              if (page.ok) {
+                const parsed = parseEpisodeHindiEmbed(page.text);
+                if (parsed.match) return { match: parsed.match, blocked: false, diag: "ok" };
+              }
+              return { match: null, blocked: Boolean(page.blocked), diag: page.diag };
+            })
+          );
+          const hit = directChecks.find((d) => d.match);
+          if (hit) {
+            setBoundedCache(epMatchCache, cacheKey, { match: hit.match, diag: "ok" }, 10 * 60_000);
+            return { match: hit.match, diag: "ok", transient: false };
+          }
+          const blockedDirect = directChecks.find((d) => d.blocked);
+          if (blockedDirect) directBlockDiag = blockedDirect.diag;
+        }
+      }
+
       const colonHead = baseTitle.includes(":") ? baseTitle.split(":")[0].trim() : "";
       const searchQueries = [
         ...new Set([fullTitle, baseTitle, colonHead, jpTitle].filter((q) => q && q.length >= 2)),
       ].slice(0, 4);
-      if (!searchQueries.length) return { match: null, diag: "no_search_match", transient: false };
+      if (!searchQueries.length) {
+        return {
+          match: null,
+          diag: directBlockDiag || "no_search_match",
+          transient: Boolean(directBlockDiag),
+        };
+      }
 
       let candidates = [];
-      let lastSearchBlockDiag = null;
+      let lastSearchBlockDiag = directBlockDiag;
       for (const q of searchQueries) {
         if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
         const res = await searchAnimeSalt(q, signal);
@@ -400,7 +462,6 @@ export async function findHindiOptionForEpisode({
       let found = null;
       let epDiag = "no_ep_page";
       let epBlocked = false;
-      const num = Number.parseInt(String(epNum || "1"), 10) || 1;
 
       if (best.isMovie) {
         if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
@@ -573,7 +634,7 @@ export async function resolveHindiStream({
         body: `hash=${encodeURIComponent(ravokHash)}&r=${encodeURIComponent(`${HINDI_BASE_URL}/`)}`,
         signal: AbortSignal.timeout(12000),
       },
-      { allowedHosts: ALLOWED_HINDI_PLAYER_HOSTS, maxRedirectHops: 0 }
+      { allowedHosts: ALLOWED_HINDI_PLAYER_HOSTS, maxRedirectHops: 0, preferHttp2: true }
     ),
     fetchHindiHostText(
       videoPageUrl,

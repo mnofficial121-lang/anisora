@@ -23,8 +23,8 @@ import {
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js?v=20261217h";
-import { AnimePlayer } from "./player.js?v=20261217h";
+} from "./api.js?v=20261217i";
+import { AnimePlayer } from "./player.js?v=20261217i";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");
@@ -1305,8 +1305,16 @@ async function renderWatch(slug, epParam, signal) {
       `
           : "";
 
+      const diag = watchState.servers.hindiDiag;
+      const hindiNote =
+        !hindi.length &&
+        diag &&
+        !["ok", "no_search_match", "no_ep_page", "no_hindi_track", "no_embed", "disabled"].includes(diag)
+          ? `<div class="server-row"><span class="server-label hindi">HIN</span><span class="muted mono-sm">Unavailable (${escHtml(diag)})</span></div>`
+          : "";
+
       wrap.innerHTML =
-        row("SUB", "sub", sub) + row("DUB", "dub", dub) + row("HIN", "hindi", hindi) ||
+        row("SUB", "sub", sub) + row("DUB", "dub", dub) + (row("HIN", "hindi", hindi) || hindiNote) ||
         `<div class="muted mono-sm">No sources available for this episode.</div>`;
 
       wrap.querySelectorAll(".server-btn").forEach((btn) => {
