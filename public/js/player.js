@@ -66,21 +66,41 @@ function createRenewingLoader(player, BaseLoader) {
       this._anisoraAborted = false;
       this.context = context;
       this.callbacks = callbacks;
+      const capturedGrant = player.grantToken;
       const runLoad = async () => {
+        let alreadyExpired = false;
         try {
           if (player.destroyed || this._anisoraAborted) return;
           const u = new URL(context.url, location.origin);
           if (u.origin === location.origin && (u.pathname.startsWith("/m/") || u.pathname.startsWith("/sg/"))) {
             const ttl = u.pathname.startsWith("/m/") ? player.manifestTtlMs : player.tokenTtlMs;
             const issuedAt = player.urlIssuedAt.get(u.pathname) ?? player.streamIssuedAt;
-            if (player.grantToken && Date.now() - issuedAt >= Math.max(30_000, ttl - 45_000)) {
+            const ageMs = Date.now() - issuedAt;
+            alreadyExpired = ageMs >= Math.max(30_000, ttl - 5_000);
+            if (
+              capturedGrant &&
+              player.grantToken === capturedGrant &&
+              ageMs >= Math.max(30_000, ttl - 45_000)
+            ) {
               const freshPath = await player.renewMediaPath(u.pathname);
-              if (this._anisoraAborted || player.destroyed) return;
+              if (this._anisoraAborted || player.destroyed || player.grantToken !== capturedGrant) return;
               context.url = new URL(freshPath, location.origin).href;
             }
           }
-        } catch {
-          // Proceed and let error handler retry or report
+        } catch (err) {
+          if (this._anisoraAborted || player.destroyed || player.grantToken !== capturedGrant) {
+            return;
+          }
+          if (err?.isRateLimit || err?.status === 429 || alreadyExpired) {
+            context._anisoraNoRetry = true;
+            callbacks.onError(
+              { code: err?.status || 403, text: err?.message || "Playback renewal failed" },
+              context,
+              null,
+              this.stats
+            );
+            return;
+          }
         }
 
         if (this._anisoraAborted || player.destroyed) return;
@@ -105,12 +125,20 @@ function createRenewingLoader(player, BaseLoader) {
           },
           onError: async (response, ctx, networkDetails, stats) => {
             const code = response?.code;
-            if ((code === 401 || code === 403) && !ctx._anisoraRetried && player.grantToken && !player.destroyed && !this._anisoraAborted) {
+            if (
+              (code === 401 || code === 403) &&
+              !ctx._anisoraRetried &&
+              !ctx._anisoraNoRetry &&
+              capturedGrant &&
+              player.grantToken === capturedGrant &&
+              !player.destroyed &&
+              !this._anisoraAborted
+            ) {
               ctx._anisoraRetried = true;
               try {
                 const oldPath = new URL(ctx.url, location.origin).pathname;
                 const freshPath = await player.renewMediaPath(oldPath);
-                if (this._anisoraAborted || player.destroyed) return;
+                if (this._anisoraAborted || player.destroyed || player.grantToken !== capturedGrant) return;
                 ctx.url = new URL(freshPath, location.origin).href;
                 super.load(ctx, config, wrappedCallbacks);
                 return;
@@ -227,6 +255,7 @@ export class AnimePlayer {
             <span class="time-readout" data-role="time">0:00 / 0:00</span>
           </div>
           <div class="ctrl-right">
+            <select class="ctrl-select hidden" data-role="audio" title="Audio Language" aria-label="Audio language"></select>
             <select class="ctrl-select" data-role="subs" title="Subtitles" aria-label="Subtitles"><option value="-1">CC Off</option></select>
             <select class="ctrl-select" data-role="quality" title="Quality" aria-label="Video quality"><option value="-1">Auto</option></select>
             <select class="ctrl-select" data-role="speed" title="Playback Speed" aria-label="Playback speed">
@@ -274,6 +303,7 @@ export class AnimePlayer {
       mute: q("mute"),
       vol: q("vol"),
       time: q("time"),
+      audio: q("audio"),
       subs: q("subs"),
       quality: q("quality"),
       speed: q("speed"),
@@ -392,6 +422,12 @@ export class AnimePlayer {
     this.el.quality.addEventListener("change", (e) => {
       if (this.hls) {
         this.hls.currentLevel = Number(e.target.value);
+      }
+    });
+
+    this.el.audio.addEventListener("change", (e) => {
+      if (this.hls) {
+        this.hls.audioTrack = Number(e.target.value);
       }
     });
 
@@ -680,6 +716,7 @@ export class AnimePlayer {
     grantToken = null,
     tokenTtlMs = 180_000,
     manifestTtlMs = 300_000,
+    preferAudioLang = null,
     tracks = [],
     thumbnailsVtt = null,
     skip = {},
@@ -750,6 +787,42 @@ export class AnimePlayer {
 
     const prefs = getPrefs();
     this.el.quality.innerHTML = `<option value="-1">Auto</option>`;
+    this.el.audio.innerHTML = "";
+    this.el.audio.classList.add("hidden");
+
+    const syncAudioSelector = () => {
+      if (!this.hls || !this.el.audio) return;
+      const aTracks = this.hls.audioTracks || [];
+      if (aTracks.length <= 1) {
+        this.el.audio.innerHTML = "";
+        this.el.audio.classList.add("hidden");
+        return;
+      }
+      this.el.audio.innerHTML = "";
+      let chosen = this.hls.audioTrack;
+      if (preferAudioLang) {
+        const want = String(preferAudioLang).toLowerCase();
+        const prefIdx = aTracks.findIndex(
+          (t) =>
+            String(t.lang || "").toLowerCase() === want ||
+            (want === "hin" && /hindi/i.test(String(t.name || "")))
+        );
+        if (prefIdx >= 0) {
+          chosen = prefIdx;
+          if (this.hls.audioTrack !== prefIdx) {
+            this.hls.audioTrack = prefIdx;
+          }
+        }
+      }
+      aTracks.forEach((t, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = t.name || t.lang || `Audio ${idx + 1}`;
+        if (idx === chosen) opt.selected = true;
+        this.el.audio.appendChild(opt);
+      });
+      this.el.audio.classList.remove("hidden");
+    };
 
     if (window.Hls && window.Hls.isSupported()) {
       const RenewingLoader = createRenewingLoader(this, window.Hls.DefaultConfig.loader);
@@ -767,6 +840,8 @@ export class AnimePlayer {
       hls.loadSource(playlistUrl);
       hls.attachMedia(this.video);
 
+      hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioSelector);
+
       hls.on(window.Hls.Events.MANIFEST_PARSED, (_, data) => {
         this.el.quality.innerHTML = `<option value="-1">Auto</option>`;
         (data.levels || []).forEach((lvl, idx) => {
@@ -775,6 +850,7 @@ export class AnimePlayer {
           opt.textContent = lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`;
           this.el.quality.appendChild(opt);
         });
+        syncAudioSelector();
         if (resumeAt > 5) {
           this.video.currentTime = resumeAt;
         }

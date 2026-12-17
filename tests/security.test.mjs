@@ -44,9 +44,17 @@ const {
   MANIFEST_TOKEN_TTL_MS,
   vault,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/security.js`);
-const { rewriteThumbsVtt, validateImagePayload, validateSegmentPayload } = await import(
-  `file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`
-);
+const {
+  rewritePlaylistOpaque,
+  rewriteThumbsVtt,
+  validateImagePayload,
+  validateSegmentPayload,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`);
+const {
+  extractFranchiseAndSeason,
+  extractPackerSkipIntervals,
+  setHindiResolverForTest,
+} = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hindi.js`);
 const {
   anonymizeIp,
   clearSecurityEventsForTest,
@@ -663,6 +671,9 @@ test("Stage 1 media validation, Express JSON errors, 405 Allow, unknown file 404
   assert.equal(validateImagePayload(pngMagic, "image/png"), "image/png");
   assert.equal(validateImagePayload(svgDoc, "image/svg+xml"), null);
   assert.equal(validateImagePayload(pngMagic, "image/jpeg"), null);
+  assert.equal(validateImagePayload(pngMagic, "image/jpeg", { allowRasterMismatch: true }), "image/png");
+  assert.equal(validateImagePayload(svgDoc, "image/jpeg", { allowRasterMismatch: true }), null);
+  assert.equal(validateImagePayload(htmlDoc, "image/jpeg", { allowRasterMismatch: true }), null);
   assert.equal(validateSegmentPayload(tsSeg, "text/html"), "video/mp2t");
   assert.equal(validateSegmentPayload(htmlDoc, "video/mp2t"), null);
 
@@ -750,11 +761,13 @@ test("Authentic HTTP playback/renew flow refreshes expired segments, blocks cros
     -2000, // already expired!
     { ep: "ep-a1", gid: "gid-a1" }
   );
-  // Direct fetch on expired segment returns 403
-  const expRes = await fetch(`${BASE_A}/sg/${expiredSegA}`, {
-    headers: { Cookie: sessA.cookie, "User-Agent": UA },
-  });
-  assert.equal(expRes.status, 403);
+  // Direct fetch on expired same-session segment returns 403 cleanly even across 16+ retries without tripping a 429 IP ban
+  for (let i = 0; i < 16; i++) {
+    const expRes = await fetch(`${BASE_A}/sg/${expiredSegA}`, {
+      headers: { Cookie: sessA.cookie, "User-Agent": UA },
+    });
+    assert.equal(expRes.status, 403);
+  }
 
   // Renew on Instance B (cross-instance) using valid grantToken + expired targetPath succeeds cleanly
   const renewOk = await fetch(`${BASE_B}/api/playback/renew`, {
@@ -1054,4 +1067,341 @@ test("Stage 3 hardening: fail-closed prod Redis/hosts, browse scrape block, isol
   assert.equal(rBan.status, 429);
   const rAfter = await fetch(`${BASE_B}/api/session/renew`, { method: "POST" });
   assert.equal(rAfter.status, 429);
+});
+
+test("Hindi multi-audio playlist rewriting, title normalization, skip extraction, and vault session isolation", async () => {
+  resetRedisStateForTest();
+  const rMock = createSharedMockRedis();
+  setRedisTransportForTest((cmd) => ({ result: rMock.exec(cmd) }));
+  setTurnstileVerifierForTest(async () => ({
+    success: true,
+    hostname: "127.0.0.1",
+    action: "session_init",
+  }));
+
+  const sid = "sess_hindi_test_01";
+  const bindOpts = { ep: "solo-leveling:abc123", gid: "grant_hi_1" };
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",LANGUAGE="jpn",NAME="Japanese",DEFAULT=YES,AUTOSELECT=YES,URI="/hls/jpnTrack"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",LANGUAGE="hin",NAME="Hindi",DEFAULT=NO,AUTOSELECT=YES,URI="/hls/hinTrack"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2048000,RESOLUTION=1280x720,AUDIO="audio"',
+    "/hls/video720",
+  ].join("\n");
+
+  const rewritten = rewritePlaylistOpaque(
+    master,
+    "https://ravok.buzz/cdn/hls/deadbeef/master.m3u8?md5=abc&expires=9999999999",
+    "https://ravok.buzz/",
+    sid,
+    bindOpts,
+    { preferAudioLang: "hin" }
+  );
+
+  // Never leak upstream host/path
+  assert.equal(rewritten.includes("ravok.buzz"), false);
+  assert.equal(rewritten.includes("/hls/"), false);
+
+  const rLines = rewritten.split(/\r?\n/);
+  const jpnLine = rLines.find((l) => l.includes('LANGUAGE="jpn"'));
+  const hinLine = rLines.find((l) => l.includes('LANGUAGE="hin"'));
+  assert.match(jpnLine, /DEFAULT=NO/);
+  assert.match(hinLine, /DEFAULT=YES/);
+
+  // Extensionless /hls/... child audio and video URIs must rewrite to /m/*.m3u8 (not /sg/)
+  const hinToken = hinLine.match(/URI="\/m\/([A-Za-z0-9_-]+)\.m3u8"/)?.[1];
+  const vidToken = rLines.find((l) => l.startsWith("/m/"))?.match(/^\/m\/([A-Za-z0-9_-]+)\.m3u8$/)?.[1];
+  assert.ok(hinToken);
+  assert.ok(vidToken);
+
+  const openedHin = vault.openWithMeta(hinToken, sid, ["m3u8"]);
+  assert.equal(openedHin.data.url, "https://ravok.buzz/hls/hinTrack");
+  assert.equal(openedHin.ep, bindOpts.ep);
+  assert.equal(openedHin.gid, bindOpts.gid);
+  // Cross-session token use fails closed
+  assert.equal(vault.openWithMeta(hinToken, "other_attacker_session", ["m3u8"]), null);
+
+  // Title normalization + season matching + non-eval packer skip parsing
+  assert.deepEqual(extractFranchiseAndSeason("Solo Leveling Season 2 -Arise from the Shadow-"), {
+    fullTitle: "Solo Leveling Season 2 -Arise from the Shadow-",
+    baseTitle: "Solo Leveling",
+    season: 2,
+  });
+  assert.deepEqual(extractFranchiseAndSeason("Jujutsu Kaisen 2nd Season"), {
+    fullTitle: "Jujutsu Kaisen 2nd Season",
+    baseTitle: "Jujutsu Kaisen",
+    season: 2,
+  });
+
+  const packedSample = `eval(function(p,a,c,k,e,d){return p}('{"0":"1-2","3":"4-5"}',10,6,'intro|137|234|outro|1452|1542'.split('|'),0,{}))`;
+  assert.deepEqual(extractPackerSkipIntervals(packedSample), {
+    intro: [137, 234],
+    outro: [1452, 1542],
+  });
+
+  // Full /api/title/:slug -> /api/playback/options -> cross-session /api/playback/source flow with mocked upstream + Hindi resolver
+  const srv = http.createServer(app);
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  const { upstream } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+  const origPage = upstream.fetchPage;
+  const origAjax = upstream.fetchAjax;
+  upstream.fetchPage = async () => ({
+    html: `
+      <div id="w-info" data-anime-id="112">
+        <div class="poster"><img src="https://cdn.example.test/poster.jpg" /></div>
+        <h1 class="title" data-jp="Shingeki no Kyojin">Attack on Titan</h1>
+        <div class="meta icons"><span class="sub">1</span></div>
+        <div class="bmeta"><div class="meta"><div><span>Type:</span><span>TV</span></div></div></div>
+      </div>
+    `,
+    finalUrl: "https://catalog.example.test/watch/attack-on-titan-hindi-test",
+  });
+  upstream.fetchAjax = async (ajaxPath) => {
+    if (String(ajaxPath).startsWith("/ajax/episode/list/")) {
+      return {
+        result: `<ul class="ep-range"><li><a data-id="ep1" data-num="1" data-sub="1" data-ids="tok1"><b>1</b></a></li></ul>`,
+      };
+    }
+    if (String(ajaxPath).startsWith("/ajax/server/list")) {
+      return {
+        result: `<div class="servers"><div class="type" data-type="sub"><li data-link-id="sub1">MegaPlay</li></div></div>`,
+      };
+    }
+    return { result: "" };
+  };
+  let capturedQuery = null;
+  setHindiResolverForTest(async (params) => {
+    capturedQuery = params;
+    return { provider: "ravok", ravokHash: "ea3ed20b6b101a09085ef09c97da1597" };
+  });
+
+  try {
+    const sess1 = await createVerifiedSession(baseUrl);
+    const sess2 = await createVerifiedSession(baseUrl);
+
+    const titleRes = await fetch(`${baseUrl}/api/title/attack-on-titan-hindi-test`, {
+      headers: authHeaders(sess1),
+    });
+    assert.equal(titleRes.status, 200);
+    const titleJson = await titleRes.json();
+    assert.ok(titleJson.episodes?.[0]?.token);
+
+    const optRes = await fetch(`${baseUrl}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sess1, json: true }),
+      body: JSON.stringify({ epToken: titleJson.episodes[0].token }),
+    });
+    assert.equal(optRes.status, 200);
+    const optJson = await optRes.json();
+    assert.equal(optJson.sub.length, 1);
+    assert.equal(optJson.hindi.length, 1);
+    assert.equal(optJson.hindi[0].label, "Hindi Multi-Audio");
+    assert.equal(capturedQuery?.title, "Attack on Titan");
+    assert.equal(capturedQuery?.epNum, "1");
+    assert.equal(JSON.stringify(optJson).includes("ravok"), false);
+
+    // Cross-session replay of Hindi sourceToken must be rejected with 403
+    const crossRes = await fetch(`${baseUrl}/api/playback/source`, {
+      method: "POST",
+      headers: authHeaders({ ...sess2, json: true }),
+      body: JSON.stringify({ sourceToken: optJson.hindi[0].token }),
+    });
+    assert.equal(crossRes.status, 403);
+
+    // /api/catalog/posters returns session-bound /img/* URLs, filters invalid slugs, and never exposes upstream CDN URLs
+    const pRes = await fetch(`${baseUrl}/api/catalog/posters`, {
+      method: "POST",
+      headers: authHeaders({ ...sess1, json: true }),
+      body: JSON.stringify({ slugs: ["attack-on-titan-hindi-test", "../etc/passwd", "bad slug!"] }),
+    });
+    assert.equal(pRes.status, 200);
+    const pJson = await pRes.json();
+    assert.match(pJson.posters["attack-on-titan-hindi-test"] || "", /^\/img\/[A-Za-z0-9_-]+$/);
+    assert.equal(Object.keys(pJson.posters).length, 1);
+    assert.equal(JSON.stringify(pJson).includes("cdn.example.test"), false);
+  } finally {
+    setHindiResolverForTest(null);
+    upstream.fetchPage = origPage;
+    upstream.fetchAjax = origAjax;
+    srv.closeAllConnections?.();
+    srv.close();
+  }
+});
+
+test("Production readiness: Vercel entrypoint exports app, /api/playback/renew throttles Redis per-segment, and Hindi failure/disable degrades safely", async () => {
+  // 1. api/index.js cleanly boots with production Vercel env flags
+  const apiUrl = `file:///${path.join(ROOT, "api/index.js").replace(/\\/g, "/")}`;
+  const bootProc = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const m = await import(${JSON.stringify(apiUrl)}); console.log(JSON.stringify({ ok: typeof m.default === "function", hasUse: typeof m.default?.use === "function" }));`,
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: "production",
+        VERCEL: "1",
+        VERCEL_ENV: "production",
+        ANISORA_NO_LISTEN: "1",
+        REQUIRE_TURNSTILE: "1",
+        TURNSTILE_SITE_KEY: "0x4AAAAAA_test_prod_site_key",
+        TURNSTILE_SECRET_KEY: "test_prod_turnstile_secret_placeholder",
+        UPSTASH_REDIS_REST_URL: "https://mock-redis.example.test",
+        UPSTASH_REDIS_REST_TOKEN: "mock_redis_token_placeholder",
+        ALLOWED_APP_HOSTS: "skyeverse.in,www.skyeverse.in",
+        PRIMARY_SITE: "https://catalog.example.test",
+        VRF_KEY: "vrf_prod_test_placeholder",
+        STREAM_AES_KEY: "0123456789abcdef",
+        STREAM_AES_IV: "fedcba9876543210",
+        CDN_TOKEN_SECRET: "cdn_prod_test_placeholder_98765",
+        SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    }
+  );
+  assert.equal(bootProc.status, 0, bootProc.stderr);
+  assert.deepEqual(JSON.parse(bootProc.stdout.trim()), { ok: true, hasUse: true });
+
+  // 2. Throttled Redis usage on /api/playback/renew during targetPath segment renewals vs keepAlive
+  resetRedisStateForTest();
+  const rMock = createSharedMockRedis();
+  setRedisTransportForTest((cmd) => ({ result: rMock.exec(cmd) }));
+  setTurnstileVerifierForTest(async () => ({
+    success: true,
+    hostname: "127.0.0.1",
+    action: "session_init",
+  }));
+
+  const sess = await createVerifiedSession(BASE_A);
+  const sid = decodeSessionCookieSid(sess.cookie);
+  const grantToken = vault.seal(
+    sid,
+    "grant",
+    {
+      gid: "gid-memo-test-1",
+      ep: "ep-memo-1",
+      masterUrl: "https://cdn.example.test/master.m3u8",
+      ref: "https://embed.example.test/",
+    },
+    10 * 60 * 1000,
+    { ep: "ep-memo-1", gid: "gid-memo-test-1" }
+  );
+  const segToken = vault.seal(
+    sid,
+    "seg",
+    { url: "https://cdn.example.test/seg-memo.ts", ref: "https://embed.example.test/" },
+    60_000,
+    { ep: "ep-memo-1", gid: "gid-memo-test-1" }
+  );
+
+  rMock.resetCount();
+  const firstRenew = await fetch(`${BASE_A}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sess, json: true }),
+    body: JSON.stringify({ grantToken, targetPath: `/sg/${segToken}` }),
+  });
+  assert.equal(firstRenew.status, 200);
+  const firstCmds = rMock.getStats().commandCount;
+  assert.ok(firstCmds >= 3, `Expected first renew to verify concurrent stream in Redis, got ${firstCmds}`);
+
+  rMock.resetCount();
+  for (let i = 0; i < 4; i++) {
+    const burst = await fetch(`${BASE_A}/api/playback/renew`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ grantToken, targetPath: `/sg/${segToken}` }),
+    });
+    assert.equal(burst.status, 200);
+    const body = await burst.json();
+    assert.ok(body.freshPath?.startsWith("/sg/"));
+  }
+  const burstCmds = rMock.getStats().commandCount;
+  assert.ok(
+    burstCmds <= 8,
+    `Expected <= 2 Redis cmds per throttled segment renew (got ${burstCmds} for 4 requests)`
+  );
+
+  rMock.resetCount();
+  const keepAliveRes = await fetch(`${BASE_A}/api/playback/renew`, {
+    method: "POST",
+    headers: authHeaders({ ...sess, json: true }),
+    body: JSON.stringify({ grantToken }),
+  });
+  assert.equal(keepAliveRes.status, 200);
+  const keepAliveCmds = rMock.getStats().commandCount;
+  assert.ok(keepAliveCmds >= 3, `Expected keepAlive renew to refresh concurrent stream TTL (got ${keepAliveCmds})`);
+
+  // 3. Upstream Hindi error or ENABLE_HINDI_AUDIO=0 degrades gracefully to hindi: [] while SUB/DUB succeed
+  const { upstream } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+  const origPage = upstream.fetchPage;
+  const origAjax = upstream.fetchAjax;
+  upstream.fetchPage = async () => ({
+    html: `
+      <div id="w-info" data-anime-id="777">
+        <div class="poster"><img src="https://cdn.example.test/p.jpg" /></div>
+        <h1 class="title">Degradation Test Anime</h1>
+        <div class="bmeta"><div class="meta"><div><span>Type:</span><span>TV</span></div></div></div>
+      </div>
+    `,
+    finalUrl: "https://catalog.example.test/watch/degrade-test",
+  });
+  upstream.fetchAjax = async (ajaxPath) => {
+    if (String(ajaxPath).startsWith("/ajax/episode/list/")) {
+      return {
+        result: `<ul class="ep-range"><li><a data-id="ep1" data-num="1" data-sub="1" data-ids="tok777"><b>1</b></a></li></ul>`,
+      };
+    }
+    if (String(ajaxPath).startsWith("/ajax/server/list")) {
+      return {
+        result: `<div class="servers"><div class="type" data-type="sub"><li data-link-id="sub777">MegaPlay</li></div></div>`,
+      };
+    }
+    return { result: "" };
+  };
+
+  try {
+    const tRes = await fetch(`${BASE_A}/api/title/degrade-test`, { headers: authHeaders(sess) });
+    assert.equal(tRes.status, 200);
+    const tJson = await tRes.json();
+    const epToken = tJson.episodes?.[0]?.token;
+    assert.ok(epToken);
+
+    setHindiResolverForTest(async () => {
+      throw new Error("Simulated upstream block");
+    });
+    const optFail = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ epToken }),
+    });
+    assert.equal(optFail.status, 200);
+    const optFailJson = await optFail.json();
+    assert.equal(optFailJson.sub.length, 1);
+    assert.deepEqual(optFailJson.hindi, []);
+
+    setHindiResolverForTest(async () => ({
+      provider: "ravok",
+      ravokHash: "ea3ed20b6b101a09085ef09c97da1597",
+    }));
+    process.env.ENABLE_HINDI_AUDIO = "0";
+    const optDisabled = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ epToken }),
+    });
+    assert.equal(optDisabled.status, 200);
+    const optDisabledJson = await optDisabled.json();
+    assert.equal(optDisabledJson.sub.length, 1);
+    assert.deepEqual(optDisabledJson.hindi, []);
+  } finally {
+    delete process.env.ENABLE_HINDI_AUDIO;
+    setHindiResolverForTest(null);
+    upstream.fetchPage = origPage;
+    upstream.fetchAjax = origAjax;
+  }
 });

@@ -4,16 +4,38 @@ let sessionState = loadSessionCache();
 let sessionPromise = null;
 let turnstileScriptPromise = null;
 
-function loadSessionCache() {
+function readSessionStore(raw) {
   try {
-    if (typeof sessionStorage === "undefined") return null;
-    const raw = sessionStorage.getItem(SESSION_META_KEY);
     if (!raw) return null;
     const p = JSON.parse(raw);
     if (p && typeof p.csrfToken === "string" && Number.isFinite(p.maxExpiresAt) && p.maxExpiresAt > Date.now() + 30_000) {
       return p;
     }
-    sessionStorage.removeItem(SESSION_META_KEY);
+  } catch {}
+  return null;
+}
+
+function loadSessionCache() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const parsed = readSessionStore(localStorage.getItem(SESSION_META_KEY));
+      if (parsed) return parsed;
+      localStorage.removeItem(SESSION_META_KEY);
+    }
+  } catch {}
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const legacy = readSessionStore(sessionStorage.getItem(SESSION_META_KEY));
+      sessionStorage.removeItem(SESSION_META_KEY);
+      if (legacy) {
+        try {
+          if (typeof localStorage !== "undefined") {
+            localStorage.setItem(SESSION_META_KEY, JSON.stringify(legacy));
+          }
+        } catch {}
+        return legacy;
+      }
+    }
   } catch {}
   return null;
 }
@@ -21,13 +43,26 @@ function loadSessionCache() {
 function saveSessionCache(state) {
   sessionState = state || null;
   try {
-    if (typeof sessionStorage === "undefined") return;
-    if (!state) {
+    if (typeof sessionStorage !== "undefined") {
       sessionStorage.removeItem(SESSION_META_KEY);
-    } else {
-      sessionStorage.setItem(SESSION_META_KEY, JSON.stringify(state));
     }
   } catch {}
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (!state) {
+      localStorage.removeItem(SESSION_META_KEY);
+    } else {
+      localStorage.setItem(SESSION_META_KEY, JSON.stringify(state));
+    }
+  } catch {}
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === SESSION_META_KEY) {
+      sessionState = readSessionStore(e.newValue);
+    }
+  });
 }
 
 function toBase64Url(bytes) {
@@ -147,18 +182,46 @@ async function acquireTurnstileToken() {
   });
 }
 
-export async function initSession(force = false) {
+async function withCrossTabSessionLock(fn) {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("anisora_session_lock", fn);
+  }
+  return fn();
+}
+
+export async function initSession(force = false, failedCsrf = null) {
+  const latest = loadSessionCache();
+  if (latest) sessionState = latest;
+
   if (!force && sessionState && Date.now() < sessionState.expiresAt - 60_000) {
     return sessionState;
   }
-  if (!force && sessionPromise) return sessionPromise;
+  if (failedCsrf && sessionState && sessionState.csrfToken !== failedCsrf && Date.now() < sessionState.expiresAt - 30_000) {
+    return sessionState;
+  }
+  if (sessionPromise) {
+    const existing = await sessionPromise.catch(() => null);
+    if (existing && (!force || (failedCsrf && existing.csrfToken !== failedCsrf))) {
+      return existing;
+    }
+  }
 
-  sessionPromise = (async () => {
+  sessionPromise = withCrossTabSessionLock(async () => {
+    const synced = loadSessionCache();
+    if (synced) sessionState = synced;
+
+    if (!force && sessionState && Date.now() < sessionState.expiresAt - 60_000) {
+      return sessionState;
+    }
+    if (failedCsrf && sessionState && sessionState.csrfToken !== failedCsrf && Date.now() < sessionState.expiresAt - 30_000) {
+      return sessionState;
+    }
+
     // Try silent short-lived session renewal if we already hold a verified session under max ceiling
     if (
-      !force &&
       sessionState &&
       sessionState.csrfToken &&
+      (!failedCsrf || sessionState.csrfToken !== failedCsrf) &&
       Date.now() < (sessionState.maxExpiresAt || 0) - 90_000
     ) {
       const ts = String(Date.now());
@@ -177,6 +240,7 @@ export async function initSession(force = false) {
         saveSessionCache(await renewRes.json());
         return sessionState;
       }
+      saveSessionCache(null);
     }
 
     const turnstileToken = await acquireTurnstileToken();
@@ -194,7 +258,7 @@ export async function initSession(force = false) {
     }
     saveSessionCache(data);
     return sessionState;
-  })();
+  });
 
   try {
     return await sessionPromise;
@@ -204,9 +268,10 @@ export async function initSession(force = false) {
 }
 
 export function getActiveSessionHeaders() {
-  if (!sessionState?.csrfToken) return {};
+  const active = sessionState || loadSessionCache();
+  if (!active?.csrfToken) return {};
   return {
-    "X-Session-Csrf": sessionState.csrfToken,
+    "X-Session-Csrf": active.csrfToken,
     "X-Req-Ts": String(Date.now()),
     "X-Req-Id": randomReqId(),
   };
@@ -236,23 +301,30 @@ async function signedFetch(method, url, bodyStr = "", signal = undefined, retrie
   });
 
   const data = await res.json().catch(() => ({}));
-  if ((res.status === 401 || data?.requireTurnstile) && !retried) {
-    saveSessionCache(null);
-    await initSession(true);
+  const isProofDesync =
+    res.status === 403 &&
+    (data?.error === "Invalid session proof" || data?.error === "Request expired");
+  if ((res.status === 401 || isProofDesync || data?.requireTurnstile) && !retried) {
+    await initSession(true, sess.csrfToken);
     return signedFetch(method, url, bodyStr, signal, true);
   }
 
   if (res.status === 429) {
     const retryAfter = res.headers.get("retry-after");
-    throw new Error(
+    const err = new Error(
       retryAfter
         ? `Too many requests. Please wait ${retryAfter}s.`
         : data.error || "Too many requests"
     );
+    err.status = 429;
+    err.isRateLimit = true;
+    throw err;
   }
 
   if (!res.ok) {
-    throw new Error(data.error || "Request failed");
+    const err = new Error(data.error || "Request failed");
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -394,6 +466,35 @@ export function toggleWatchlist(item) {
 export function updateWatchlistStatus(slug, status) {
   const next = getWatchlist().map((x) => (x.slug === slug ? { ...x, status } : x));
   localStorage.setItem(WATCHLIST_KEY, JSON.stringify(next));
+}
+
+export function updateSavedPosters(posterMap = {}) {
+  if (!posterMap || typeof posterMap !== "object") return;
+  try {
+    const hist = getHistory();
+    let hChanged = false;
+    const nextHist = hist.map((x) => {
+      const p = safeLocalPoster(posterMap[x.slug]);
+      if (posterMap[x.slug] && p !== FALLBACK_POSTER && x.poster !== p) {
+        hChanged = true;
+        return { ...x, poster: p };
+      }
+      return x;
+    });
+    if (hChanged) localStorage.setItem(HISTORY_KEY, JSON.stringify(nextHist));
+
+    const wl = getWatchlist();
+    let wChanged = false;
+    const nextWl = wl.map((x) => {
+      const p = safeLocalPoster(posterMap[x.slug]);
+      if (posterMap[x.slug] && p !== FALLBACK_POSTER && x.poster !== p) {
+        wChanged = true;
+        return { ...x, poster: p };
+      }
+      return x;
+    });
+    if (wChanged) localStorage.setItem(WATCHLIST_KEY, JSON.stringify(nextWl));
+  } catch {}
 }
 
 export function formatTime(sec) {

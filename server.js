@@ -20,7 +20,12 @@ import {
   parseWeeklyScheduleDays,
 } from "./src/parsers.js";
 import { recordSecurityEvent } from "./src/monitor.js";
-import { flushBandwidthToRedis, recordAbuseFailure, registerConcurrentStream } from "./src/redis.js";
+import {
+  flushBandwidthToRedis,
+  isIpSoftBlockedInInstance,
+  recordAbuseFailure,
+  registerConcurrentStream,
+} from "./src/redis.js";
 import {
   DL_TOKEN_TTL_MS,
   enforceAppHostMiddleware,
@@ -36,6 +41,7 @@ import {
   VTT_TOKEN_TTL_MS,
 } from "./src/security.js";
 import { PlaybackLimitError, resolveSealedStream } from "./src/stream.js";
+import { findHindiOptionForEpisode, resolveHindiStream } from "./src/hindi.js";
 import { upstream } from "./src/upstream.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -143,7 +149,19 @@ function parseQueryValues(raw, allowSet) {
   return out;
 }
 
+const posterUrlCache = new Map(); // slug -> { url, exp }
+const MAX_POSTER_CACHE = 600;
+function rememberPoster(slug, rawUrl) {
+  if (!slug || !rawUrl) return;
+  if (!posterUrlCache.has(slug) && posterUrlCache.size >= MAX_POSTER_CACHE) {
+    const oldest = posterUrlCache.keys().next().value;
+    if (oldest) posterUrlCache.delete(oldest);
+  }
+  posterUrlCache.set(slug, { url: rawUrl, exp: Date.now() + 12 * 60 * 60 * 1000 });
+}
+
 function sealCard(sid, item) {
+  rememberPoster(item.slug, item.poster);
   return {
     slug: item.slug,
     latestEp: item.latestEp || null,
@@ -441,6 +459,53 @@ app.get("/api/catalog/browse", async (req, res) => {
   }
 });
 
+app.post("/api/catalog/posters", requireCatalogAuth, async (req, res) => {
+  try {
+    const rawSlugs = Array.isArray(req.body?.slugs) ? req.body.slugs : [];
+    const slugs = [...new Set(rawSlugs.map((s) => sanitizeSlug(s)).filter(Boolean))].slice(0, 16);
+    if (!slugs.length) return res.json({ posters: {} });
+
+    const sid = req.session.id;
+    const posters = {};
+    const missing = [];
+    const now = Date.now();
+
+    for (const slug of slugs) {
+      const hit = posterUrlCache.get(slug);
+      if (hit && hit.exp > now && hit.url) {
+        posters[slug] = vault.sealImage(sid, hit.url);
+      } else {
+        missing.push(slug);
+      }
+    }
+
+    if (missing.length) {
+      await Promise.all(
+        missing.slice(0, 6).map(async (slug) => {
+          try {
+            const cachedTitle = getCache(`title:${slug}`);
+            if (cachedTitle?.detail?.poster) {
+              rememberPoster(slug, cachedTitle.detail.poster);
+              posters[slug] = vault.sealImage(sid, cachedTitle.detail.poster);
+              return;
+            }
+            const { html } = await upstream.fetchPage(`/watch/${slug}`);
+            const detail = parseWatchDetail(html);
+            if (detail?.poster) {
+              rememberPoster(slug, detail.poster);
+              posters[slug] = vault.sealImage(sid, detail.poster);
+            }
+          } catch {}
+        })
+      );
+    }
+
+    return res.json({ posters });
+  } catch {
+    return res.json({ posters: {} });
+  }
+});
+
 app.get("/api/catalog/surprise", async (_req, res) => {
   try {
     const { finalUrl } = await upstream.fetchPage("/random");
@@ -532,6 +597,7 @@ app.get("/api/title/:slug", async (req, res) => {
 
     const sid = req.session.id;
     const d = raw.detail;
+    rememberPoster(slug, d.poster);
 
     const episodes = raw.episodes.map((ep) => {
       const epKey = `${slug}:${crypto
@@ -551,6 +617,11 @@ app.get("/api/title/:slug", async (req, res) => {
             serverToken: ep.serverToken,
             slug,
             epKey,
+            epNum: ep.num,
+            animeTitle: d.title,
+            jpTitle: d.jpTitle,
+            altNames: d.altNames,
+            mediaType: d.type,
             titleLabel: `${d.title}-Ep-${ep.num}`,
           },
           EP_TOKEN_TTL_MS,
@@ -613,10 +684,33 @@ app.post("/api/playback/options", async (req, res) => {
       return res.status(403).json({ error: "Session expired" });
     }
 
-    const json = await upstream.fetchAjax(
-      `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
-      `/watch/${epData.slug}`
-    );
+    const hindiAc = new AbortController();
+    let hindiTimer = null;
+    const [json, hindiOpt] = await Promise.all([
+      upstream.fetchAjax(
+        `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
+        `/watch/${epData.slug}`
+      ),
+      Promise.race([
+        findHindiOptionForEpisode({
+          title: epData.animeTitle || "",
+          jpTitle: epData.jpTitle || "",
+          altNames: epData.altNames || "",
+          mediaType: epData.mediaType || "",
+          epNum: epData.epNum || "1",
+          slug: epData.slug || "",
+          signal: hindiAc.signal,
+        }).catch(() => null),
+        new Promise((resolve) => {
+          hindiTimer = setTimeout(() => {
+            hindiAc.abort();
+            resolve(null);
+          }, 3800);
+        }),
+      ]).finally(() => {
+        if (hindiTimer) clearTimeout(hindiTimer);
+      }),
+    ]);
     const groups = parseServers(json?.result || "");
     const sid = req.session.id;
 
@@ -637,9 +731,32 @@ app.post("/api/playback/options", async (req, res) => {
         ),
       }));
 
+    const hindi = hindiOpt?.ravokHash
+      ? [
+          {
+            label: "Hindi Multi-Audio",
+            token: vault.seal(
+              sid,
+              "srv",
+              {
+                provider: "ravok",
+                ravokHash: hindiOpt.ravokHash,
+                watchSlug: epData.slug,
+                epKey: epData.epKey || "",
+                titleLabel: epData.titleLabel,
+                preferAudioLang: "hin",
+              },
+              SRV_TOKEN_TTL_MS,
+              { ep: epData.epKey || "" }
+            ),
+          },
+        ]
+      : [];
+
     res.json({
       sub: sealGroup(groups.sub || []),
       dub: sealGroup(groups.dub || []),
+      hindi,
     });
   } catch {
     res.status(502).json({ error: "Unable to load sources" });
@@ -651,7 +768,7 @@ app.post("/api/playback/source", async (req, res) => {
     const sourceToken = typeof req.body?.sourceToken === "string" ? req.body.sourceToken : "";
     const meta = vault.openWithMeta(sourceToken, req.session.id, ["srv"]);
     const srvData = meta?.data;
-    if (!srvData || !srvData.linkId) {
+    if (!srvData || (!srvData.linkId && !(srvData.provider === "ravok" && srvData.ravokHash))) {
       await recordAbuseFailure(req.clientIp, "invalid_source_token", req.session.id);
       return res.status(403).json({ error: "Source expired" });
     }
@@ -662,15 +779,26 @@ app.post("/api/playback/source", async (req, res) => {
       ? vault.openWithMeta(prevGrantToken, req.session.id, ["grant"])
       : null;
 
-    const sealed = await resolveSealedStream({
-      linkId: srvData.linkId,
-      watchSlug: srvData.watchSlug,
-      epKey: srvData.epKey || meta.ep || "",
-      sid: req.session.id,
-      clientIp: req.clientIp,
-      replaceGid: prevGrantMeta?.data?.gid || "",
-      titleLabel: srvData.titleLabel,
-    });
+    const sealed =
+      srvData.provider === "ravok"
+        ? await resolveHindiStream({
+            ravokHash: srvData.ravokHash,
+            watchSlug: srvData.watchSlug,
+            epKey: srvData.epKey || meta.ep || "",
+            sid: req.session.id,
+            clientIp: req.clientIp,
+            replaceGid: prevGrantMeta?.data?.gid || "",
+            titleLabel: srvData.titleLabel,
+          })
+        : await resolveSealedStream({
+            linkId: srvData.linkId,
+            watchSlug: srvData.watchSlug,
+            epKey: srvData.epKey || meta.ep || "",
+            sid: req.session.id,
+            clientIp: req.clientIp,
+            replaceGid: prevGrantMeta?.data?.gid || "",
+            titleLabel: srvData.titleLabel,
+          });
 
     res.json(sealed);
   } catch (err) {
@@ -682,6 +810,9 @@ app.post("/api/playback/source", async (req, res) => {
   }
 });
 
+const STREAM_RENEW_MEMO_TTL_MS = 40_000;
+const streamRenewMemo = new Map(); // gid -> lastRedisVerifyMs
+
 app.post("/api/playback/renew", async (req, res) => {
   try {
     const grantToken = typeof req.body?.grantToken === "string" ? req.body.grantToken : "";
@@ -692,26 +823,46 @@ app.post("/api/playback/renew", async (req, res) => {
       return res.status(403).json({ error: "Playback grant expired" });
     }
 
-    const bwState = await flushBandwidthToRedis(req.clientIp);
-    if (bwState.exceeded) {
-      recordSecurityEvent("bandwidth_quota_exceeded", {
+    const hasTargetPath = req.body?.targetPath !== undefined;
+    const forceFlush = req.body?.flush === true;
+    const now = Date.now();
+    const lastVerifiedAt = streamRenewMemo.get(grant.gid) || 0;
+    const skipRedisChecks =
+      hasTargetPath &&
+      !forceFlush &&
+      !isIpSoftBlockedInInstance(req.clientIp) &&
+      lastVerifiedAt > 0 &&
+      now - lastVerifiedAt < STREAM_RENEW_MEMO_TTL_MS;
+
+    if (!skipRedisChecks) {
+      const bwState = await flushBandwidthToRedis(req.clientIp);
+      if (bwState.exceeded) {
+        recordSecurityEvent("bandwidth_quota_exceeded", {
+          ip: req.clientIp,
+          sid: req.session.id,
+          usedBytes: bwState.usedBytes,
+        });
+        res.setHeader("Retry-After", "3600");
+        return res.status(429).json({ error: "Daily bandwidth quota reached" });
+      }
+
+      const streamLimit = await registerConcurrentStream({
         ip: req.clientIp,
         sid: req.session.id,
-        usedBytes: bwState.usedBytes,
+        gid: grant.gid,
+        ttlSec: 180,
       });
-      res.setHeader("Retry-After", "3600");
-      return res.status(429).json({ error: "Daily bandwidth quota reached" });
-    }
+      if (!streamLimit.allowed) {
+        streamRenewMemo.delete(grant.gid);
+        res.setHeader("Retry-After", String(streamLimit.retryAfter || 30));
+        return res.status(429).json({ error: "Concurrent playback limit reached" });
+      }
 
-    const streamLimit = await registerConcurrentStream({
-      ip: req.clientIp,
-      sid: req.session.id,
-      gid: grant.gid,
-      ttlSec: 180,
-    });
-    if (!streamLimit.allowed) {
-      res.setHeader("Retry-After", String(streamLimit.retryAfter || 30));
-      return res.status(429).json({ error: "Concurrent playback limit reached" });
+      if (streamRenewMemo.size >= 1000) {
+        const oldest = streamRenewMemo.keys().next().value;
+        if (oldest) streamRenewMemo.delete(oldest);
+      }
+      streamRenewMemo.set(grant.gid, now);
     }
 
     const bindOpts = { ep: grantMeta.ep || grant.ep || "", gid: grant.gid };
@@ -758,7 +909,11 @@ app.post("/api/playback/renew", async (req, res) => {
     const masterId = vault.seal(
       req.session.id,
       "m3u8",
-      { url: grant.masterUrl, ref: grant.ref },
+      {
+        url: grant.masterUrl,
+        ref: grant.ref,
+        ...(grant.preferAudioLang ? { preferAudioLang: grant.preferAudioLang } : {}),
+      },
       MANIFEST_TOKEN_TTL_MS,
       bindOpts
     );
@@ -781,6 +936,7 @@ app.all("/api/catalog/home", methodNotAllowed("GET, HEAD"));
 app.all("/api/catalog/row/:tab", methodNotAllowed("GET, HEAD"));
 app.all("/api/catalog/search", methodNotAllowed("GET, HEAD"));
 app.all("/api/catalog/browse", methodNotAllowed("GET, HEAD"));
+app.all("/api/catalog/posters", methodNotAllowed("POST"));
 app.all("/api/catalog/surprise", methodNotAllowed("GET, HEAD"));
 app.all("/api/catalog/schedule", methodNotAllowed("GET, HEAD"));
 app.all("/api/title/:slug", methodNotAllowed("GET, HEAD"));

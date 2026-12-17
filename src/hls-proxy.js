@@ -115,14 +115,16 @@ export function detectRasterImageMime(buf) {
   return null;
 }
 
-export function validateImagePayload(buf, rawDeclaredMime) {
+export function validateImagePayload(buf, rawDeclaredMime, { allowRasterMismatch = false } = {}) {
   const declared = normalizeDeclaredMime(rawDeclaredMime);
   if (declared && !ALLOWED_RASTER_IMAGE_MIMES.has(declared)) {
-    return null;
+    if (!allowRasterMismatch || declared !== "application/octet-stream") {
+      return null;
+    }
   }
   const detected = detectRasterImageMime(buf);
   if (!detected) return null;
-  if (declared && declared !== detected) {
+  if (!allowRasterMismatch && declared && declared !== detected) {
     return null;
   }
   return detected;
@@ -222,17 +224,59 @@ const activeSessionDownloads = new Map();
 let activeGlobalDownloads = 0;
 const MAX_GLOBAL_DOWNLOADS = 4;
 
-function rewritePlaylistOpaque(text, basePlaylistUrl, referer, sid, bindOpts = {}) {
-  const lines = text.split(/\r?\n/);
+function applyPreferredAudioDefault(line, preferAudioLang) {
+  if (!preferAudioLang || !/^#EXT-X-MEDIA:/i.test(line) || !/TYPE=AUDIO/i.test(line)) {
+    return line;
+  }
+  const want = String(preferAudioLang).trim().toLowerCase();
+  const langMatch = line.match(/LANGUAGE="([^"]+)"/i)?.[1]?.toLowerCase() || "";
+  const nameMatch = line.match(/NAME="([^"]+)"/i)?.[1]?.toLowerCase() || "";
+  const isTarget =
+    langMatch === want ||
+    (want === "hin" && (nameMatch.includes("hindi") || langMatch === "hi"));
+
+  let updated = line;
+  if (/DEFAULT=(?:YES|NO)/i.test(updated)) {
+    updated = updated.replace(/DEFAULT=(?:YES|NO)/i, `DEFAULT=${isTarget ? "YES" : "NO"}`);
+  } else {
+    updated = `${updated},DEFAULT=${isTarget ? "YES" : "NO"}`;
+  }
+  if (isTarget) {
+    if (/AUTOSELECT=(?:YES|NO)/i.test(updated)) {
+      updated = updated.replace(/AUTOSELECT=(?:YES|NO)/i, "AUTOSELECT=YES");
+    } else {
+      updated = `${updated},AUTOSELECT=YES`;
+    }
+  }
+  return updated;
+}
+
+export function rewritePlaylistOpaque(
+  text,
+  basePlaylistUrl,
+  referer,
+  sid,
+  bindOpts = {},
+  { preferAudioLang = null } = {}
+) {
+  const lines = String(text || "").split(/\r?\n/);
+  let expectVariantPlaylist = false;
+
   return lines
-    .map((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return line;
+    .map((rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return rawLine;
 
       if (trimmed.startsWith("#")) {
-        return line.replace(/URI="([^"]+)"/g, (_, rawUri) => {
+        expectVariantPlaylist = /^#EXT-X-STREAM-INF:/i.test(trimmed);
+        const isSubPlaylistMediaTag =
+          /^#EXT-X-MEDIA:/i.test(trimmed) &&
+          /TYPE=(?:AUDIO|SUBTITLES|CLOSED-CAPTIONS)/i.test(trimmed);
+        const adjusted = applyPreferredAudioDefault(rawLine, preferAudioLang);
+
+        return adjusted.replace(/URI="([^"]+)"/g, (_, rawUri) => {
           const abs = new URL(rawUri, basePlaylistUrl).toString();
-          if (/\.m3u8(\?|$)/i.test(abs)) {
+          if (isSubPlaylistMediaTag || /\.m3u8(\?|$)/i.test(abs)) {
             const id = vault.seal(sid, "m3u8", { url: abs, ref: referer }, MANIFEST_TOKEN_TTL_MS, bindOpts);
             return `URI="/m/${id}.m3u8"`;
           }
@@ -241,8 +285,10 @@ function rewritePlaylistOpaque(text, basePlaylistUrl, referer, sid, bindOpts = {
         });
       }
 
+      const wasVariant = expectVariantPlaylist;
+      expectVariantPlaylist = false;
       const abs = new URL(trimmed, basePlaylistUrl).toString();
-      if (/\.m3u8(\?|$)/i.test(abs)) {
+      if (wasVariant || /\.m3u8(\?|$)/i.test(abs)) {
         const id = vault.seal(sid, "m3u8", { url: abs, ref: referer }, MANIFEST_TOKEN_TTL_MS, bindOpts);
         return `/m/${id}.m3u8`;
       }
@@ -289,8 +335,13 @@ export function registerVaultMediaRoutes(app) {
       const meta = vault.openWithMeta(req.params.id, req.session.id, ["m3u8"]);
       const entry = meta?.data;
       if (!entry) {
-        recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "m3u8" });
-        await recordAbuseFailure(req.clientIp, "bad_m3u8_token", req.session.id);
+        const isExpiredSameSession = Boolean(
+          vault.openWithMeta(req.params.id, req.session.id, ["m3u8"], { allowExpired: true })
+        );
+        if (!isExpiredSameSession) {
+          recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "m3u8" });
+          await recordAbuseFailure(req.clientIp, "bad_m3u8_token", req.session.id);
+        }
         return res.status(403).send("Unavailable");
       }
       await assertSafeHttpsTarget(entry.url);
@@ -302,10 +353,17 @@ export function registerVaultMediaRoutes(app) {
       }
 
       const text = (await readBodyLimited(upstreamRes, MAX_PLAYLIST_BYTES)).toString("utf8");
-      const rewritten = rewritePlaylistOpaque(text, entry.url, entry.ref, req.session.id, {
-        ep: meta.ep,
-        gid: meta.gid,
-      });
+      const rewritten = rewritePlaylistOpaque(
+        text,
+        entry.url,
+        entry.ref,
+        req.session.id,
+        {
+          ep: meta.ep,
+          gid: meta.gid,
+        },
+        { preferAudioLang: entry.preferAudioLang || null }
+      );
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
       return res.send(rewritten);
@@ -319,8 +377,13 @@ export function registerVaultMediaRoutes(app) {
       const meta = vault.openWithMeta(req.params.id, req.session.id, ["seg"]);
       const entry = meta?.data;
       if (!entry) {
-        recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "seg" });
-        await recordAbuseFailure(req.clientIp, "bad_seg_token", req.session.id);
+        const isExpiredSameSession = Boolean(
+          vault.openWithMeta(req.params.id, req.session.id, ["seg"], { allowExpired: true })
+        );
+        if (!isExpiredSameSession) {
+          recordSecurityEvent("media_token_rejected", { ip: req.clientIp, sid: req.session.id, kind: "seg" });
+          await recordAbuseFailure(req.clientIp, "bad_seg_token", req.session.id);
+        }
         return res.status(403).send("Unavailable");
       }
       await assertSafeHttpsTarget(entry.url);
@@ -439,13 +502,17 @@ export function registerVaultMediaRoutes(app) {
       }
 
       const declaredMime = normalizeDeclaredMime(upstreamRes.headers.get("content-type"));
-      if (declaredMime && !ALLOWED_RASTER_IMAGE_MIMES.has(declaredMime)) {
+      if (
+        declaredMime &&
+        !ALLOWED_RASTER_IMAGE_MIMES.has(declaredMime) &&
+        declaredMime !== "application/octet-stream"
+      ) {
         await upstreamRes.body?.cancel().catch(() => {});
         return res.status(403).end();
       }
 
       const buf = await readBodyLimited(upstreamRes, MAX_IMG_BYTES);
-      const verifiedMime = validateImagePayload(buf, declaredMime);
+      const verifiedMime = validateImagePayload(buf, declaredMime, { allowRasterMismatch: true });
       if (!verifiedMime) {
         return res.status(403).end();
       }

@@ -20,6 +20,7 @@ import {
   SAFE_IMG_PATH_RE,
   savePrefs,
   toggleWatchlist,
+  updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
 } from "./api.js";
@@ -58,6 +59,21 @@ function ensureAppMeta() {
   return appMetaPromise;
 }
 let activePlayer = null;
+const TAB_GRANT_KEY = "anisora_tab_grant_v1";
+function readTabGrant() {
+  try {
+    return sessionStorage.getItem(TAB_GRANT_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+function saveTabGrant(tok) {
+  try {
+    if (tok) sessionStorage.setItem(TAB_GRANT_KEY, tok);
+    else sessionStorage.removeItem(TAB_GRANT_KEY);
+  } catch {}
+}
+let lastStreamGrantToken = readTabGrant();
 let heroTimer = null;
 let faceTimer = null;
 let headerFaceIdx = 0;
@@ -66,6 +82,35 @@ let searchDebounce = null;
 let searchAbort = null;
 let routeAbort = null;
 let watchState = null;
+const refreshedPosterSlugs = new Set();
+
+async function refreshSavedPosters(root, items, signal) {
+  const slugs = [
+    ...new Set(
+      (items || [])
+        .map((x) => x?.slug)
+        .filter((s) => s && !refreshedPosterSlugs.has(s))
+    ),
+  ].slice(0, 16);
+  if (!slugs.length) return;
+  for (const s of slugs) refreshedPosterSlugs.add(s);
+
+  try {
+    const r = await apiPost("/api/catalog/posters", { slugs }, signal);
+    const posters = r?.posters;
+    if (!posters || typeof posters !== "object") return;
+    updateSavedPosters(posters);
+    if (signal?.aborted) return;
+    root?.querySelectorAll("[data-poster-slug]").forEach((img) => {
+      const p = posters[img.dataset.posterSlug];
+      if (p && SAFE_IMG_PATH_RE.test(p) && img.getAttribute("src") !== p) {
+        img.src = p;
+      }
+    });
+  } catch {
+    for (const s of slugs) refreshedPosterSlugs.delete(s);
+  }
+}
 
 const HEADER_CHARACTER_FACES = [
   { url: "/assets/faces/face-1.png", title: "Levi Ackerman" },
@@ -126,6 +171,9 @@ function setSplashProgress(pct) {
 
 let splashDone = false;
 function dismissSplash() {
+  try {
+    sessionStorage.setItem("anisora_intro_seen", "1");
+  } catch {}
   if (!bootSplash || splashDone) return;
   splashDone = true;
   setSplashProgress(100);
@@ -180,6 +228,10 @@ function cleanupView() {
   }
   lightsOverlay.classList.add("hidden");
   if (activePlayer) {
+    if (activePlayer.grantToken) {
+      lastStreamGrantToken = activePlayer.grantToken;
+      saveTabGrant(lastStreamGrantToken);
+    }
     activePlayer.destroy();
     activePlayer = null;
   }
@@ -308,7 +360,7 @@ async function renderHome(signal) {
                 return `
                   <div class="continue-card">
                     <a href="/watch/${escHtml(h.slug)}/ep-${escHtml(h.epNum)}" class="continue-link" data-link>
-                      <img src="${escHtml(h.poster || FALLBACK_POSTER)}" alt="${escHtml(h.title)}" loading="lazy" />
+                      <img src="${escHtml(h.poster || FALLBACK_POSTER)}" data-poster-slug="${escHtml(h.slug)}" alt="${escHtml(h.title)}" loading="lazy" />
                       <div class="continue-info">
                         <div class="continue-title">${escHtml(h.title)}</div>
                         <div class="continue-ep">Ep ${escHtml(h.epNum)} &middot; ${formatTime(h.currentTime)}${h.duration ? ` / ${formatTime(h.duration)}` : ""}</div>
@@ -462,6 +514,9 @@ async function renderHome(signal) {
       </div>
     `;
     applyDynamicStyles(appEl);
+    if (history.length) {
+      refreshSavedPosters(appEl, history.slice(0, 6), signal);
+    }
 
     const heroEl = document.getElementById("hero-carousel");
     const setHero = (nextIdx) => {
@@ -855,7 +910,7 @@ function renderWatchlistPage() {
                 return `
                   <div class="continue-card">
                     <a href="/watch/${escHtml(h.slug)}/ep-${escHtml(h.epNum)}" class="continue-link" data-link>
-                      <img src="${escHtml(h.poster || FALLBACK_POSTER)}" alt="${escHtml(h.title)}" />
+                      <img src="${escHtml(h.poster || FALLBACK_POSTER)}" data-poster-slug="${escHtml(h.slug)}" alt="${escHtml(h.title)}" />
                       <div class="continue-info">
                         <div class="continue-title">${escHtml(h.title)}</div>
                         <div class="continue-ep">Ep ${escHtml(h.epNum)} &middot; ${formatTime(h.currentTime)}</div>
@@ -880,7 +935,7 @@ function renderWatchlistPage() {
                 (item) => `
               <div class="anime-card">
                 <a href="/watch/${escHtml(item.slug)}" class="card-poster" data-link>
-                  <img src="${escHtml(item.poster || FALLBACK_POSTER)}" alt="${escHtml(item.title)}" />
+                  <img src="${escHtml(item.poster || FALLBACK_POSTER)}" data-poster-slug="${escHtml(item.slug)}" alt="${escHtml(item.title)}" />
                   <div class="card-badges">
                     <span class="type-pill">${escHtml(item.type || "ANIME")}</span>
                   </div>
@@ -902,6 +957,7 @@ function renderWatchlistPage() {
     }
   `;
   applyDynamicStyles(appEl);
+  refreshSavedPosters(appEl, [...history, ...list]);
 
   document.getElementById("btn-clear-history")?.addEventListener("click", () => {
     clearHistory();
@@ -949,7 +1005,7 @@ async function renderWatch(slug, epParam, signal) {
       detail,
       episodes,
       currentEp: initialEp || null,
-      servers: { sub: [], dub: [] },
+      servers: { sub: [], dub: [], hindi: [] },
       activeLang: prefs.preferLang || "sub",
       activeSourceToken: null,
       failedTokens: new Set(),
@@ -1233,7 +1289,7 @@ async function renderWatch(slug, epParam, signal) {
     function renderServerButtons() {
       const wrap = document.getElementById("server-groups");
       if (!wrap) return;
-      const { sub = [], dub = [] } = watchState.servers;
+      const { sub = [], dub = [], hindi = [] } = watchState.servers;
       const row = (label, cls, list) =>
         list.length
           ? `
@@ -1250,7 +1306,7 @@ async function renderWatch(slug, epParam, signal) {
           : "";
 
       wrap.innerHTML =
-        row("SUB", "sub", sub) + row("DUB", "dub", dub) ||
+        row("SUB", "sub", sub) + row("DUB", "dub", dub) + row("HIN", "hindi", hindi) ||
         `<div class="muted mono-sm">No sources available for this episode.</div>`;
 
       wrap.querySelectorAll(".server-btn").forEach((btn) => {
@@ -1276,11 +1332,13 @@ async function renderWatch(slug, epParam, signal) {
           "/api/playback/source",
           {
             sourceToken,
-            prevGrantToken: activePlayer?.grantToken || undefined,
+            prevGrantToken: activePlayer?.grantToken || lastStreamGrantToken || undefined,
           },
           signal
         );
         if (!watchState || signal.aborted) return;
+        lastStreamGrantToken = stream.grantToken || lastStreamGrantToken;
+        saveTabGrant(lastStreamGrantToken);
         const ep = watchState.currentEp;
         const resumeAt = getEpisodeProgress(slug, ep?.num);
 
@@ -1314,33 +1372,32 @@ async function renderWatch(slug, epParam, signal) {
           grantToken: stream.grantToken,
           tokenTtlMs: stream.tokenTtlMs,
           manifestTtlMs: stream.manifestTtlMs,
+          preferAudioLang: stream.preferAudioLang || null,
           tracks: stream.tracks,
           thumbnailsVtt: stream.thumbsUrl,
           skip: stream.skip,
           resumeAt,
         });
       } catch (err) {
-        if (err.name !== "AbortError") {
-          tryNextFailoverServer(err.message);
+        if (err.name === "AbortError") return;
+        if (err.status === 429 || err.isRateLimit) {
+          activePlayer?.showError(err.message);
+          showToast(err.message);
+          return;
         }
+        tryNextFailoverServer(err.message);
       }
     }
 
     function tryNextFailoverServer(reason) {
       if (!watchState) return;
       watchState.failedTokens.add(watchState.activeSourceToken);
-      const primaryPool = (watchState.servers[watchState.activeLang] || []).map((s) => ({
-        ...s,
-        lang: watchState.activeLang,
-      }));
-      const altLang = watchState.activeLang === "sub" ? "dub" : "sub";
-      const altPool = (watchState.servers[altLang] || []).map((s) => ({
-        ...s,
-        lang: altLang,
-      }));
-      const next = [...primaryPool, ...altPool].find(
-        (s) => !watchState.failedTokens.has(s.token)
+      const langs = ["sub", "dub", "hindi"];
+      const order = [watchState.activeLang, ...langs.filter((l) => l !== watchState.activeLang)];
+      const pool = order.flatMap((l) =>
+        (watchState.servers[l] || []).map((s) => ({ ...s, lang: l }))
       );
+      const next = pool.find((s) => !watchState.failedTokens.has(s.token));
       if (next) {
         showToast(`Switching to ${next.label} (${next.lang.toUpperCase()})...`);
         watchState.activeLang = next.lang;
@@ -1382,7 +1439,8 @@ async function renderWatch(slug, epParam, signal) {
         const preferred =
           servers[watchState.activeLang]?.[0] ||
           servers.sub?.[0] ||
-          servers.dub?.[0];
+          servers.dub?.[0] ||
+          servers.hindi?.[0];
         if (preferred) {
           await playSource(preferred.token);
         } else {
@@ -1616,7 +1674,12 @@ searchInput.addEventListener("input", () => {
           `<a href="/browse?mode=filter&keyword=${encodeURIComponent(q)}" class="search-all-link" data-link data-save-search="${escHtml(q)}">View all results for "${escHtml(q)}" &rarr;</a>`;
 
         searchDropdown.querySelectorAll("[data-save-search]").forEach((a) => {
-          a.addEventListener("click", () => pushSearchHistory(a.dataset.saveSearch));
+          a.addEventListener("click", () => {
+            pushSearchHistory(a.dataset.saveSearch);
+            if (!String(a.getAttribute("href") || "").startsWith("/browse")) {
+              searchInput.value = "";
+            }
+          });
         });
       }
       searchDropdown.classList.remove("hidden");
@@ -1671,11 +1734,18 @@ document.getElementById("btn-random-mobile")?.addEventListener("click", jumpRand
 window.addEventListener("popstate", route);
 
 (async function init() {
-  let hadSession = false;
+  const syncSearchPlaceholder = () => {
+    if (!searchInput) return;
+    searchInput.placeholder =
+      window.innerWidth <= 640 ? "Search anime..." : "Search anime, movies, studios...";
+  };
+  syncSearchPlaceholder();
+  window.matchMedia?.("(max-width: 640px)")?.addEventListener?.("change", syncSearchPlaceholder);
+  let hadSeenIntro = false;
   try {
-    hadSession = Boolean(sessionStorage.getItem("anisora_sess_v2"));
+    hadSeenIntro = Boolean(sessionStorage.getItem("anisora_intro_seen"));
   } catch {}
-  const minIntroPromise = hadSession ? Promise.resolve() : new Promise((r) => setTimeout(r, 1250));
+  const minIntroPromise = hadSeenIntro ? Promise.resolve() : new Promise((r) => setTimeout(r, 1250));
   setSplashProgress(35);
   updateWatchlistBadge();
   startHeaderFaceReel();

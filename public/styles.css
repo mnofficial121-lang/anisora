@@ -748,6 +748,7 @@ img { display: block; max-width: 100%; }
   height: 62px;
   object-fit: cover;
   border-radius: 6px;
+  background: var(--bg-card);
   flex-shrink: 0;
 }
 .search-hit-title { font-weight: 600; font-size: 0.88rem; line-height: 1.25; }
@@ -1699,6 +1700,7 @@ img { display: block; max-width: 100%; }
 }
 .server-label.sub { background: rgba(56, 189, 248, 0.14); color: var(--sub); }
 .server-label.dub { background: rgba(167, 139, 250, 0.14); color: var(--dub); }
+.server-label.hindi { background: rgba(249, 115, 22, 0.16); color: #fb923c; }
 .server-btn {
   border: 1px solid var(--border);
   background: var(--bg-card);
@@ -1750,6 +1752,7 @@ img { display: block; max-width: 100%; }
 }
 .ep-btn:hover { border-color: var(--border-strong); background: var(--bg-hover); }
 .ep-btn.active { background: var(--accent); border-color: transparent; color: #fff; }
+.ep-btn.active .ep-row-num { color: #fff; }
 .ep-btn.watched:not(.active) { opacity: 0.55; }
 .ep-row-btn {
   display: flex;
