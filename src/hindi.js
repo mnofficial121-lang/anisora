@@ -209,9 +209,12 @@ async function fetchHindiHostText(
   }
   const text = (await readBodyLimited(res, MAX_HTML_BYTES)).toString("utf8");
   if (
-    /<title>\s*(?:just a moment|attention required)/i.test(text) ||
+    /<title>\s*(?:just a moment|attention required|access denied)/i.test(text) ||
     text.includes("_cf_chl_opt") ||
-    text.includes("cf-browser-verification")
+    text.includes("cf-browser-verification") ||
+    text.includes("cdn-cgi/challenge-platform") ||
+    /enable javascript and cookies to continue/i.test(text) ||
+    /sorry,\s*you have been blocked/i.test(text)
   ) {
     return {
       ok: false,
