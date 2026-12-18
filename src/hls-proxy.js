@@ -1,6 +1,11 @@
 import crypto from "node:crypto";
 import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
 import { signCdnUrl } from "./crypto.js";
+import {
+  ALLOWED_HINDI_PLAYER_HOSTS,
+  fetchViaHindiRelay,
+  getHindiRelayConfig,
+} from "./hindi.js";
 import { recordSecurityEvent } from "./monitor.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
 import {
@@ -316,6 +321,22 @@ async function fetchCdnResponse(targetUrl, referer, timeoutMs = 20000) {
       { ...reqOpts, signal: AbortSignal.timeout(timeoutMs) },
       { maxRedirectHops: 0, preferHttp2: true }
     );
+    if ((retry.res.status === 403 || retry.res.status === 503) && getHindiRelayConfig()) {
+      const targetHost = new URL(signedTarget).hostname.toLowerCase();
+      const refHost = new URL(referer).hostname.toLowerCase();
+      if (ALLOWED_HINDI_PLAYER_HOSTS.has(targetHost) || ALLOWED_HINDI_PLAYER_HOSTS.has(refHost)) {
+        await retry.res.body?.cancel().catch(() => {});
+        try {
+          return await fetchViaHindiRelay(
+            signedTarget,
+            { ...reqOpts, signal: AbortSignal.timeout(timeoutMs) },
+            { maxRedirectHops: 0 }
+          );
+        } catch {
+          return new Response("", { status: 502 });
+        }
+      }
+    }
     return retry.res;
   }
   return first.res;

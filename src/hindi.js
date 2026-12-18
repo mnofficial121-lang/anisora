@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import * as cheerio from "cheerio";
-import { DEFAULT_USER_AGENT, IS_TEST_ENV } from "./config.js";
+import { DEFAULT_USER_AGENT, IS_TEST_ENV, IS_VERCEL } from "./config.js";
 import { b64url } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
 import { registerConcurrentStream } from "./redis.js";
@@ -161,6 +161,116 @@ function formatHindiCookieHeader() {
   return [...hindiCookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
+/**
+ * Detect genuine Cloudflare/WAF interstitial challenge pages without rejecting
+ * normal 200 OK pages that include passive JS Detection telemetry scripts.
+ */
+export function isChallengeHtml(html) {
+  const text = String(html || "");
+  if (!text) return false;
+  return (
+    /<title>\s*(?:just a moment|attention required|access denied)/i.test(text) ||
+    text.includes("_cf_chl_opt") ||
+    text.includes("cf-browser-verification") ||
+    /<form[^>]+id=["']challenge-form["']/i.test(text) ||
+    /enable javascript and cookies to continue/i.test(text) ||
+    /sorry,\s*you have been blocked/i.test(text)
+  );
+}
+
+/**
+ * Return configured optional non-AWS HTTPS egress relay settings for Hindi providers.
+ */
+export function getHindiRelayConfig() {
+  const url = String(process.env.HINDI_RELAY_URL || "").trim();
+  const token = String(process.env.HINDI_RELAY_TOKEN || "").trim();
+  return url ? { url, token } : null;
+}
+
+/**
+ * Forward an already-allowlisted Hindi upstream request through an optional validated HTTPS relay.
+ */
+export async function fetchViaHindiRelay(
+  targetUrl,
+  reqOpts = {},
+  safeOpts = {},
+  relayOverride = null
+) {
+  const relay = relayOverride || getHindiRelayConfig();
+  if (!relay?.url) {
+    throw new Error("Hindi relay not configured");
+  }
+  await assertSafeHttpsTarget(targetUrl, safeOpts?.allowedHosts || null);
+  await assertSafeHttpsTarget(relay.url);
+  const relayHost = new URL(relay.url).hostname;
+  const { res } = await safeFetch(
+    relay.url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(relay.token ? { "X-Relay-Auth": relay.token } : {}),
+      },
+      body: JSON.stringify({
+        url: targetUrl,
+        method: String(reqOpts.method || "GET").toUpperCase(),
+        headers: reqOpts.headers || {},
+        body: typeof reqOpts.body === "string" ? reqOpts.body : undefined,
+      }),
+      signal: reqOpts.signal,
+    },
+    {
+      allowedHosts: new Set([relayHost]),
+      maxRedirectHops: 0,
+      redirectAllowedHosts: new Set([relayHost]),
+      preferHttp2: true,
+    }
+  );
+  return res;
+}
+
+async function fetchHindiTarget(url, reqOpts, safeOpts) {
+  const relay = getHindiRelayConfig();
+  const direct = () => safeFetch(url, reqOpts, safeOpts);
+
+  if (!relay) {
+    const out = await direct();
+    return { res: out.res, viaRelay: false };
+  }
+
+  if (IS_VERCEL) {
+    try {
+      const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
+      if (relayRes.status < 500) {
+        return { res: relayRes, viaRelay: true };
+      }
+      await relayRes.body?.cancel().catch(() => {});
+    } catch {
+      // Fall back to direct fetch if relay errors or rejects
+    }
+    const out = await direct();
+    return { res: out.res, viaRelay: false };
+  }
+
+  try {
+    const out = await direct();
+    if (out.res.status !== 403 && out.res.status !== 503 && out.res.status !== 429) {
+      return { res: out.res, viaRelay: false };
+    }
+    await out.res.body?.cancel().catch(() => {});
+    try {
+      const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
+      return { res: relayRes, viaRelay: true };
+    } catch {
+      const retryOut = await direct();
+      return { res: retryOut.res, viaRelay: false };
+    }
+  } catch {
+    const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
+    return { res: relayRes, viaRelay: true };
+  }
+}
+
 async function fetchHindiHostText(
   url,
   allowedHosts,
@@ -176,22 +286,25 @@ async function fetchHindiHostText(
 
   const isIndexHost = allowedHosts === ALLOWED_HINDI_INDEX_HOSTS;
   const cookieHdr = isIndexHost ? formatHindiCookieHeader() : "";
-  const { res } = await safeFetch(
-    url,
-    {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Cache-Control": "no-cache",
-        ...(cookieHdr ? { Cookie: cookieHdr } : {}),
-        ...extraHeaders,
-      },
-      signal: reqSignal,
+  const reqOpts = {
+    headers: {
+      "User-Agent": DEFAULT_USER_AGENT,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Cache-Control": "no-cache",
+      ...(cookieHdr ? { Cookie: cookieHdr } : {}),
+      ...extraHeaders,
     },
-    { allowedHosts, maxRedirectHops: 2, redirectAllowedHosts: allowedHosts, preferHttp2: true }
-  );
-  if (isIndexHost) ingestHindiCookies(res);
+    signal: reqSignal,
+  };
+  const safeOpts = {
+    allowedHosts,
+    maxRedirectHops: 2,
+    redirectAllowedHosts: allowedHosts,
+    preferHttp2: true,
+  };
+  const { res, viaRelay } = await fetchHindiTarget(url, reqOpts, safeOpts);
+  if (isIndexHost && !viaRelay) ingestHindiCookies(res);
 
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
@@ -208,14 +321,7 @@ async function fetchHindiHostText(
     };
   }
   const text = (await readBodyLimited(res, MAX_HTML_BYTES)).toString("utf8");
-  if (
-    /<title>\s*(?:just a moment|attention required|access denied)/i.test(text) ||
-    text.includes("_cf_chl_opt") ||
-    text.includes("cf-browser-verification") ||
-    text.includes("cdn-cgi/challenge-platform") ||
-    /enable javascript and cookies to continue/i.test(text) ||
-    /sorry,\s*you have been blocked/i.test(text)
-  ) {
+  if (isChallengeHtml(text)) {
     return {
       ok: false,
       status: res.status,
@@ -412,6 +518,13 @@ export async function findHindiOptionForEpisode({
           if (hit) {
             setBoundedCache(epMatchCache, cacheKey, { match: hit.match, diag: "ok" }, 10 * 60_000);
             return { match: hit.match, diag: "ok", transient: false };
+          }
+          if (directChecks.length > 0 && directChecks.every((d) => d.blocked)) {
+            return {
+              match: null,
+              diag: directChecks[0].diag || "upstream_http_403",
+              transient: true,
+            };
           }
           const blockedDirect = directChecks.find((d) => d.blocked);
           if (blockedDirect) directBlockDiag = blockedDirect.diag;
@@ -623,7 +736,7 @@ export async function resolveHindiStream({
   const apiUrl = `${RAVOK_BASE_URL}/player/index.php?data=${encodeURIComponent(ravokHash)}&do=getVideo`;
 
   const [apiFetch, videoPage] = await Promise.all([
-    safeFetch(
+    fetchHindiTarget(
       apiUrl,
       {
         method: "POST",

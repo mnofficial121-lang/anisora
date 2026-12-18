@@ -51,9 +51,12 @@ const {
   validateSegmentPayload,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hls-proxy.js`);
 const {
+  ALLOWED_HINDI_INDEX_HOSTS,
   deriveDirectSlugCandidates,
   extractFranchiseAndSeason,
   extractPackerSkipIntervals,
+  fetchViaHindiRelay,
+  isChallengeHtml,
   scoreCandidate,
   setHindiResolverForTest,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/hindi.js`);
@@ -1389,7 +1392,39 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     upstream.fetchAjax = origAjax;
   }
 
-  // 4. api/index.js cleanly boots with production Vercel env flags
+  // 4. Passive JSD script must not false-trigger challenge block; relay enforces SSRF + allowlist
+  const validAnimeSaltHtml = `
+    <html><head><title>Solo Leveling 2x1</title></head>
+    <body>
+      <iframe data-src="https://ravok.buzz/video/f23775b54b9e62e2d15498c3b9418630"></iframe>
+      <script>(function(){var a='/cdn-cgi/challenge-platform/scripts/jsd/main.js';})();</script>
+    </body></html>`;
+  assert.equal(isChallengeHtml(validAnimeSaltHtml), false);
+  assert.equal(isChallengeHtml("<title>Just a moment...</title><div>_cf_chl_opt</div>"), true);
+  assert.equal(isChallengeHtml('<form id="challenge-form"></form>'), true);
+
+  await assert.rejects(
+    () =>
+      fetchViaHindiRelay(
+        "https://animesalt.cx/episode/solo-leveling-2x1/",
+        {},
+        { allowedHosts: ALLOWED_HINDI_INDEX_HOSTS },
+        { url: "http://127.0.0.1:9999/relay", token: "x" }
+      ),
+    /HTTPS|Blocked/i
+  );
+  await assert.rejects(
+    () =>
+      fetchViaHindiRelay(
+        "https://evil.example/steal",
+        {},
+        { allowedHosts: ALLOWED_HINDI_INDEX_HOSTS },
+        { url: "https://relay.example.test/fetch", token: "x" }
+      ),
+    /allowlisted|Host|resolve/i
+  );
+
+  // 5. api/index.js cleanly boots with production Vercel env flags
   const apiUrl = `file:///${path.join(ROOT, "api/index.js").replace(/\\/g, "/")}`;
   const bootProc = spawnSync(
     process.execPath,
