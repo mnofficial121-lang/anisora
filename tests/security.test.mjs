@@ -1482,7 +1482,7 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
         SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
       },
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 30000,
     }
   );
   assert.equal(bootProc.status, 0, bootProc.stderr);

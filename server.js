@@ -780,11 +780,6 @@ app.post("/api/playback/options", async (req, res) => {
 });
 
 app.post("/api/playback/source", async (req, res) => {
-  let clientAborted = false;
-  const onAbortClose = () => {
-    if (!res.writableFinished) clientAborted = true;
-  };
-  res.on("close", onAbortClose);
   try {
     const sourceToken = typeof req.body?.sourceToken === "string" ? req.body.sourceToken : "";
     const meta = vault.openWithMeta(sourceToken, req.session.id, ["srv"]);
@@ -821,15 +816,6 @@ app.post("/api/playback/source", async (req, res) => {
             titleLabel: srvData.titleLabel,
           });
 
-    if (clientAborted || req.destroyed || res.destroyed) {
-      const gid = vault.openWithMeta(sealed.grantToken, req.session.id, ["grant"])?.data?.gid;
-      if (gid) {
-        await releaseConcurrentStream({ ip: req.clientIp, gid }).catch(() => {});
-      }
-      if (!res.headersSent) res.status(499).end();
-      return;
-    }
-
     res.json(sealed);
   } catch (err) {
     if (err instanceof PlaybackLimitError) {
@@ -837,8 +823,6 @@ app.post("/api/playback/source", async (req, res) => {
       return res.status(429).json({ error: err.message });
     }
     res.status(502).json({ error: "Stream unavailable" });
-  } finally {
-    res.off("close", onAbortClose);
   }
 });
 
