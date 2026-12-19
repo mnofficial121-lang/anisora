@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   ALLOWED_APP_HOSTS,
   IS_PRODUCTION,
+  TURNSTILE_ENABLED,
   TURNSTILE_SECRET_KEY,
 } from "./config.js";
 import { recordSecurityEvent } from "./monitor.js";
@@ -58,6 +59,10 @@ export async function verifyTurnstileToken({
   requestHost,
   expectedAction = "session_init",
 }) {
+  if (!TURNSTILE_ENABLED && !customTurnstileVerifierForTest) {
+    return { ok: true, mode: "disabled-by-config" };
+  }
+
   const cleanToken = typeof token === "string" ? token.trim() : "";
   if (!cleanToken || cleanToken.length < 10 || cleanToken.length > 2048) {
     recordSecurityEvent("turnstile_rejected", { ip: remoteIp, reason: "missing_or_malformed" });

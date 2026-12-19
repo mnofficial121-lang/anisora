@@ -92,11 +92,13 @@ const CLOUDFLARE_DUMMY_KEYS = new Set([
   "3x0000000000000000000000000000000AA",
 ]);
 
+export const TURNSTILE_ENABLED = process.env.DISABLE_TURNSTILE !== "1";
+
 function readTurnstileConfig() {
   const siteKey = String(process.env.TURNSTILE_SITE_KEY || "").trim();
   const secretKey = String(process.env.TURNSTILE_SECRET_KEY || "").trim();
   const requireTurnstile =
-    IS_PRODUCTION || process.env.REQUIRE_TURNSTILE === "1";
+    TURNSTILE_ENABLED && (IS_PRODUCTION || process.env.REQUIRE_TURNSTILE === "1");
 
   if (requireTurnstile) {
     if (!siteKey) MISSING_ENV.push("TURNSTILE_SITE_KEY");
@@ -118,7 +120,7 @@ function readTurnstileConfig() {
       );
     }
   }
-  return { siteKey, secretKey };
+  return { siteKey: TURNSTILE_ENABLED ? siteKey : "", secretKey: TURNSTILE_ENABLED ? secretKey : "" };
 }
 
 const tsCfg = readTurnstileConfig();

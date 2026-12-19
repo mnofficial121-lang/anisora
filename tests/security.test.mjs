@@ -1539,4 +1539,46 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     if (prevCfUrl === undefined) delete process.env.HINDI_RELAY_URL;
     else process.env.HINDI_RELAY_URL = prevCfUrl;
   }
+
+  // 7. Explicit DISABLE_TURNSTILE=1 disables Turnstile cleanly in production without breaking boot or rendering
+  const cfgUrl = `file:///${path.join(ROOT, "src/config.js").replace(/\\/g, "/")}`;
+  const htmlUrl = `file:///${path.join(ROOT, "src/html.js").replace(/\\/g, "/")}`;
+  const tsUrl = `file:///${path.join(ROOT, "src/turnstile.js").replace(/\\/g, "/")}`;
+  const noTsProc = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const c = await import(${JSON.stringify(cfgUrl)}); const h = await import(${JSON.stringify(htmlUrl)}); const t = await import(${JSON.stringify(tsUrl)}); const v = await t.verifyTurnstileToken({ token: "local-dev-session-token", remoteIp: "1.2.3.4", requestHost: "www.skyeverse.in" }); console.log(JSON.stringify({ enabled: c.TURNSTILE_ENABLED, hasEmptyAttr: h.INDEX_HTML.includes('data-ts-sitekey=""'), ok: v.ok, mode: v.mode }));`,
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: "production",
+        VERCEL: "1",
+        VERCEL_ENV: "production",
+        DISABLE_TURNSTILE: "1",
+        TURNSTILE_SITE_KEY: "0x4AAAAAA_test_prod_site_key",
+        TURNSTILE_SECRET_KEY: "test_prod_turnstile_secret_placeholder",
+        UPSTASH_REDIS_REST_URL: "https://mock-redis.example.test",
+        UPSTASH_REDIS_REST_TOKEN: "mock_redis_token_placeholder",
+        ALLOWED_APP_HOSTS: "skyeverse.in,www.skyeverse.in",
+        PRIMARY_SITE: "https://catalog.example.test",
+        VRF_KEY: "vrf_prod_test_placeholder",
+        STREAM_AES_KEY: "0123456789abcdef",
+        STREAM_AES_IV: "fedcba9876543210",
+        CDN_TOKEN_SECRET: "cdn_prod_test_placeholder_98765",
+        SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
+      },
+      encoding: "utf8",
+      timeout: 15000,
+    }
+  );
+  assert.equal(noTsProc.status, 0, noTsProc.stderr);
+  assert.deepEqual(JSON.parse(noTsProc.stdout.trim()), {
+    enabled: false,
+    hasEmptyAttr: true,
+    ok: true,
+    mode: "disabled-by-config",
+  });
 });

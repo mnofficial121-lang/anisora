@@ -1,4 +1,4 @@
-import { TURNSTILE_SITE_KEY } from "./config.js";
+import { TURNSTILE_ENABLED, TURNSTILE_SITE_KEY } from "./config.js";
 
 function escAttr(str) {
   return String(str || "")
@@ -270,7 +270,7 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
 </html>
 `;
 
-export function renderIndexHtml(siteKey = TURNSTILE_SITE_KEY) {
+export function renderIndexHtml(siteKey = TURNSTILE_ENABLED ? TURNSTILE_SITE_KEY : "") {
   return INDEX_TEMPLATE.replace("__ANISORA_TS_SITEKEY__", escAttr(siteKey));
 }
 
