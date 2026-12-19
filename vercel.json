@@ -8,6 +8,10 @@
   },
   "rewrites": [
     {
+      "source": "/api/hindi-edge",
+      "destination": "/api/hindi-edge"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index.js"
     }

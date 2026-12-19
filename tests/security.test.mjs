@@ -56,6 +56,7 @@ const {
   extractFranchiseAndSeason,
   extractPackerSkipIntervals,
   fetchViaHindiRelay,
+  getHindiRelayConfigs,
   isChallengeHtml,
   scoreCandidate,
   setHindiResolverForTest,
@@ -1424,14 +1425,15 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     /allowlisted|Host|resolve/i
   );
 
-  // 5. api/index.js cleanly boots with production Vercel env flags
+  // 5. api/index.js cleanly boots with production Vercel env flags and Edge relay precedes Worker relay
   const apiUrl = `file:///${path.join(ROOT, "api/index.js").replace(/\\/g, "/")}`;
+  const hindiUrl = `file:///${path.join(ROOT, "src/hindi.js").replace(/\\/g, "/")}`;
   const bootProc = spawnSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
-      `const m = await import(${JSON.stringify(apiUrl)}); console.log(JSON.stringify({ ok: typeof m.default === "function", hasUse: typeof m.default?.use === "function" }));`,
+      `const m = await import(${JSON.stringify(apiUrl)}); const h = await import(${JSON.stringify(hindiUrl)}); console.log(JSON.stringify({ ok: typeof m.default === "function", hasUse: typeof m.default?.use === "function", relayKinds: h.getHindiRelayConfigs().map((r) => ({ kind: r.kind, url: r.url })) }));`,
     ],
     {
       env: {
@@ -1451,6 +1453,8 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
         STREAM_AES_KEY: "0123456789abcdef",
         STREAM_AES_IV: "fedcba9876543210",
         CDN_TOKEN_SECRET: "cdn_prod_test_placeholder_98765",
+        HINDI_RELAY_URL: "https://hindi-relay.skyeverse.workers.dev",
+        HINDI_RELAY_TOKEN: "test_prod_relay_token_value_12345",
         SESSION_SECRET: crypto.createHash("sha256").update("anisora-prod-smoke-seed").digest("hex"),
       },
       encoding: "utf8",
@@ -1458,5 +1462,81 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     }
   );
   assert.equal(bootProc.status, 0, bootProc.stderr);
-  assert.deepEqual(JSON.parse(bootProc.stdout.trim()), { ok: true, hasUse: true });
+  assert.deepEqual(JSON.parse(bootProc.stdout.trim()), {
+    ok: true,
+    hasUse: true,
+    relayKinds: [
+      { kind: "edge", url: "https://www.skyeverse.in/api/hindi-edge" },
+      { kind: "worker", url: "https://hindi-relay.skyeverse.workers.dev" },
+    ],
+  });
+
+  // 6. Edge Hindi relay enforces method, fail-closed token auth, SSRF guards, and allowlists
+  const edgeMod = await import(`file:///${path.join(ROOT, "api/hindi-edge.js").replace(/\\/g, "/")}`);
+  assert.equal(edgeMod.config?.runtime, "edge");
+  assert.ok(edgeMod.isAllowedEdgeRelayTarget("https://animesalt.cx/episode/naruto-1x1/"));
+  assert.ok(edgeMod.isAllowedEdgeRelayTarget("https://sub.ravok.buzz/manifest.m3u8"));
+  assert.ok(edgeMod.isAllowedEdgeRelayTarget("https://as-cdn27.top/p/seg.js", "https://ravok.buzz/"));
+  assert.equal(edgeMod.isAllowedEdgeRelayTarget("https://as-cdn27.top/p/seg.js", ""), null);
+  assert.equal(edgeMod.isAllowedEdgeRelayTarget("https://127.0.0.1/secret"), null);
+  assert.equal(edgeMod.isAllowedEdgeRelayTarget("http://animesalt.cx/"), null);
+  assert.equal(edgeMod.isAllowedEdgeRelayTarget("https://evil.example/"), null);
+
+  const prevRelayToken = process.env.HINDI_RELAY_TOKEN;
+  const prevEdgeUrl = process.env.EDGE_HINDI_RELAY_URL;
+  const prevCfUrl = process.env.HINDI_RELAY_URL;
+  try {
+    delete process.env.HINDI_RELAY_TOKEN;
+    const getMethodRes = await edgeMod.default(new Request("https://www.skyeverse.in/api/hindi-edge", { method: "GET" }));
+    assert.equal(getMethodRes.status, 405);
+    assert.equal(getMethodRes.headers.get("allow"), "POST");
+    assert.equal(getMethodRes.headers.get("cache-control"), "no-store");
+
+    const unconfiguredRes = await edgeMod.default(
+      new Request("https://www.skyeverse.in/api/hindi-edge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://animesalt.cx/episode/naruto-1x1/" }),
+      })
+    );
+    assert.equal(unconfiguredRes.status, 503);
+
+    process.env.HINDI_RELAY_TOKEN = "test_edge_relay_token_value_12345";
+    const badAuthRes = await edgeMod.default(
+      new Request("https://www.skyeverse.in/api/hindi-edge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Relay-Auth": "wrong" },
+        body: JSON.stringify({ url: "https://animesalt.cx/episode/naruto-1x1/" }),
+      })
+    );
+    assert.equal(badAuthRes.status, 401);
+
+    const ssrfRes = await edgeMod.default(
+      new Request("https://www.skyeverse.in/api/hindi-edge", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Relay-Auth": process.env.HINDI_RELAY_TOKEN,
+        },
+        body: JSON.stringify({ url: "https://evil.example/steal" }),
+      })
+    );
+    assert.equal(ssrfRes.status, 403);
+
+    // Off-Vercel local order puts worker relay before edge relay; on Vercel edge comes first
+    process.env.EDGE_HINDI_RELAY_URL = "https://www.skyeverse.in/api/hindi-edge";
+    process.env.HINDI_RELAY_URL = "https://hindi-relay.skyeverse.workers.dev";
+    const offVercelRelays = getHindiRelayConfigs();
+    assert.deepEqual(
+      offVercelRelays.map((r) => r.kind),
+      ["worker", "edge"]
+    );
+  } finally {
+    if (prevRelayToken === undefined) delete process.env.HINDI_RELAY_TOKEN;
+    else process.env.HINDI_RELAY_TOKEN = prevRelayToken;
+    if (prevEdgeUrl === undefined) delete process.env.EDGE_HINDI_RELAY_URL;
+    else process.env.EDGE_HINDI_RELAY_URL = prevEdgeUrl;
+    if (prevCfUrl === undefined) delete process.env.HINDI_RELAY_URL;
+    else process.env.HINDI_RELAY_URL = prevCfUrl;
+  }
 });

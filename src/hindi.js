@@ -1,6 +1,13 @@
 import crypto from "node:crypto";
 import * as cheerio from "cheerio";
-import { DEFAULT_USER_AGENT, IS_TEST_ENV, IS_VERCEL } from "./config.js";
+import {
+  ALLOWED_APP_HOSTS,
+  CANONICAL_APP_ORIGIN,
+  DEFAULT_USER_AGENT,
+  IS_TEST_ENV,
+  IS_VERCEL,
+  VERCEL_ENV,
+} from "./config.js";
 import { b64url } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
 import { registerConcurrentStream } from "./redis.js";
@@ -178,28 +185,59 @@ export function isChallengeHtml(html) {
   );
 }
 
+function resolveEdgeHindiRelayUrl() {
+  const explicit = String(process.env.EDGE_HINDI_RELAY_URL || "").trim();
+  if (explicit) return explicit;
+  if (!IS_VERCEL || VERCEL_ENV !== "production") return "";
+  const canonical = String(CANONICAL_APP_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (canonical.startsWith("https://")) {
+    return `${canonical}/api/hindi-edge`;
+  }
+  const wwwHost = [...ALLOWED_APP_HOSTS].find(
+    (h) => h.startsWith("www.") && !h.includes(":")
+  );
+  const fallbackHost =
+    wwwHost ||
+    String(process.env.VERCEL_PROJECT_PRODUCTION_URL || "").trim().toLowerCase() ||
+    [...ALLOWED_APP_HOSTS].find((h) => !h.includes(":")) ||
+    "";
+  return fallbackHost ? `https://${fallbackHost}/api/hindi-edge` : "";
+}
+
+/**
+ * Return ordered configured HTTPS egress relays for Hindi upstream providers.
+ */
+export function getHindiRelayConfigs() {
+  const token = String(process.env.HINDI_RELAY_TOKEN || "").trim();
+  const cfUrl = String(process.env.HINDI_RELAY_URL || "").trim();
+  const edgeUrl = token.length >= 16 ? resolveEdgeHindiRelayUrl() : "";
+
+  const out = [];
+  const seen = new Set();
+  const pushRelay = (url, relayToken, kind) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, token: relayToken, kind });
+  };
+
+  if (IS_VERCEL) {
+    pushRelay(edgeUrl, token, "edge");
+    pushRelay(cfUrl, token, "worker");
+  } else {
+    pushRelay(cfUrl, token, "worker");
+    pushRelay(edgeUrl, token, "edge");
+  }
+  return out;
+}
+
 /**
  * Return configured optional non-AWS HTTPS egress relay settings for Hindi providers.
  */
 export function getHindiRelayConfig() {
-  const url = String(process.env.HINDI_RELAY_URL || "").trim();
-  const token = String(process.env.HINDI_RELAY_TOKEN || "").trim();
-  return url ? { url, token } : null;
+  return getHindiRelayConfigs()[0] || null;
 }
 
-/**
- * Forward an already-allowlisted Hindi upstream request through an optional validated HTTPS relay.
- */
-export async function fetchViaHindiRelay(
-  targetUrl,
-  reqOpts = {},
-  safeOpts = {},
-  relayOverride = null
-) {
-  const relay = relayOverride || getHindiRelayConfig();
-  if (!relay?.url) {
-    throw new Error("Hindi relay not configured");
-  }
+async function sendRelayRequest(relay, targetUrl, reqOpts = {}, safeOpts = {}) {
   await assertSafeHttpsTarget(targetUrl, safeOpts?.allowedHosts || null);
   await assertSafeHttpsTarget(relay.url);
   const relayHost = new URL(relay.url).hostname;
@@ -209,6 +247,7 @@ export async function fetchViaHindiRelay(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "X-Relay-Hop": "1",
         ...(relay.token ? { "X-Relay-Auth": relay.token } : {}),
       },
       body: JSON.stringify({
@@ -229,27 +268,83 @@ export async function fetchViaHindiRelay(
   return res;
 }
 
+/**
+ * Forward an already-allowlisted Hindi upstream request through configured validated HTTPS relays.
+ */
+export async function fetchViaHindiRelay(
+  targetUrl,
+  reqOpts = {},
+  safeOpts = {},
+  relayOverride = null
+) {
+  if (relayOverride) {
+    if (!relayOverride?.url) {
+      throw new Error("Hindi relay not configured");
+    }
+    return sendRelayRequest(relayOverride, targetUrl, reqOpts, safeOpts);
+  }
+
+  const relays = getHindiRelayConfigs();
+  if (!relays.length) {
+    throw new Error("Hindi relay not configured");
+  }
+
+  let lastRes = null;
+  let lastErr = null;
+  for (let i = 0; i < relays.length; i += 1) {
+    if (reqOpts.signal?.aborted) {
+      throw reqOpts.signal.reason || new DOMException("The operation was aborted", "AbortError");
+    }
+    try {
+      const res = await sendRelayRequest(relays[i], targetUrl, reqOpts, safeOpts);
+      const isLast = i === relays.length - 1;
+      if ((res.status !== 403 && res.status !== 429 && res.status < 500) || isLast) {
+        return res;
+      }
+      await res.body?.cancel().catch(() => {});
+      lastRes = res;
+    } catch (err) {
+      if (reqOpts.signal?.aborted) throw err;
+      lastErr = err;
+    }
+  }
+  if (lastRes) return lastRes;
+  throw lastErr || new Error("Hindi relay failed");
+}
+
 async function fetchHindiTarget(url, reqOpts, safeOpts) {
-  const relay = getHindiRelayConfig();
+  const relays = getHindiRelayConfigs();
   const direct = () => safeFetch(url, reqOpts, safeOpts);
 
-  if (!relay) {
+  if (!relays.length) {
     const out = await direct();
     return { res: out.res, viaRelay: false };
   }
 
   if (IS_VERCEL) {
-    try {
-      const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
-      if (relayRes.status < 500) {
-        return { res: relayRes, viaRelay: true };
+    let lastBlockedStatus = 0;
+    for (const relay of relays) {
+      if (reqOpts.signal?.aborted) break;
+      try {
+        const relayRes = await sendRelayRequest(relay, url, reqOpts, safeOpts);
+        if (relayRes.status !== 403 && relayRes.status !== 429 && relayRes.status < 500) {
+          return { res: relayRes, viaRelay: true };
+        }
+        lastBlockedStatus = relayRes.status;
+        await relayRes.body?.cancel().catch(() => {});
+      } catch (err) {
+        if (reqOpts.signal?.aborted) throw err;
       }
-      await relayRes.body?.cancel().catch(() => {});
-    } catch {
-      // Fall back to direct fetch if relay errors or rejects
     }
-    const out = await direct();
-    return { res: out.res, viaRelay: false };
+    try {
+      const out = await direct();
+      return { res: out.res, viaRelay: false };
+    } catch (err) {
+      if (lastBlockedStatus) {
+        return { res: new Response("", { status: lastBlockedStatus }), viaRelay: false };
+      }
+      throw err;
+    }
   }
 
   try {
@@ -259,14 +354,14 @@ async function fetchHindiTarget(url, reqOpts, safeOpts) {
     }
     await out.res.body?.cancel().catch(() => {});
     try {
-      const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
+      const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts);
       return { res: relayRes, viaRelay: true };
     } catch {
       const retryOut = await direct();
       return { res: retryOut.res, viaRelay: false };
     }
   } catch {
-    const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts, relay);
+    const relayRes = await fetchViaHindiRelay(url, reqOpts, safeOpts);
     return { res: relayRes, viaRelay: true };
   }
 }
