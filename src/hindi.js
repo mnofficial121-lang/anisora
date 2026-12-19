@@ -25,6 +25,7 @@ const MAX_CACHE_ENTRIES = 150;
 const searchCache = new Map(); // queryKey -> { exp, val }
 const seriesCache = new Map(); // seriesSlug -> { exp, val }
 const epMatchCache = new Map(); // cacheKey -> { exp, val: { match, diag } }
+const ravokMasterCache = new Map(); // ravokHash -> { exp, val: { masterUrl, masterPlaylistText } }
 const inflightLookups = new Map();
 const hindiCookies = new Map(); // cookieName -> value for Cloudflare/session continuity
 
@@ -255,6 +256,7 @@ async function sendRelayRequest(relay, targetUrl, reqOpts = {}, safeOpts = {}) {
         method: String(reqOpts.method || "GET").toUpperCase(),
         headers: reqOpts.headers || {},
         body: typeof reqOpts.body === "string" ? reqOpts.body : undefined,
+        ...(reqOpts.followRavokMaster ? { followRavokMaster: true } : {}),
       }),
       signal: reqOpts.signal,
     },
@@ -793,6 +795,87 @@ export function extractPackerSkipIntervals(html) {
 }
 
 /**
+ * Read a short-lived same-instance cached Ravok master playlist fetched atomically with getVideo.
+ */
+export function getCachedRavokMaster(ravokHash) {
+  const hit = getBoundedCache(ravokMasterCache, String(ravokHash || ""));
+  return hit ? hit.val : null;
+}
+
+/**
+ * Call Ravok getVideo and fetch the IP-bound master playlist from the exact same egress IP.
+ */
+export async function fetchRavokMasterPlaylist(ravokHash, timeoutMs = 12000) {
+  if (!/^[A-Za-z0-9]{8,64}$/.test(String(ravokHash || ""))) {
+    throw new Error("Invalid stream hash");
+  }
+
+  const videoPageUrl = `${RAVOK_BASE_URL}/video/${encodeURIComponent(ravokHash)}`;
+  const apiUrl = `${RAVOK_BASE_URL}/player/index.php?data=${encodeURIComponent(ravokHash)}&do=getVideo`;
+
+  const apiFetch = await fetchHindiTarget(
+    apiUrl,
+    {
+      method: "POST",
+      headers: {
+        "User-Agent": DEFAULT_USER_AGENT,
+        Referer: videoPageUrl,
+        Origin: RAVOK_BASE_URL,
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: `hash=${encodeURIComponent(ravokHash)}&r=${encodeURIComponent(`${HINDI_BASE_URL}/`)}`,
+      followRavokMaster: true,
+      signal: AbortSignal.timeout(timeoutMs),
+    },
+    { allowedHosts: ALLOWED_HINDI_PLAYER_HOSTS, maxRedirectHops: 0, preferHttp2: true }
+  );
+
+  if (!apiFetch.res.ok) {
+    await apiFetch.res.body?.cancel().catch(() => {});
+    throw new Error("Hindi stream unavailable");
+  }
+
+  const srcJson = JSON.parse((await readBodyLimited(apiFetch.res, MAX_HTML_BYTES)).toString("utf8"));
+  const rawMasterUrl = srcJson?.masterUrl || srcJson?.videoSource || srcJson?.securedLink;
+  if (!rawMasterUrl || !srcJson?.hls) {
+    throw new Error("Hindi stream unavailable");
+  }
+
+  await assertSafeHttpsTarget(rawMasterUrl);
+
+  let masterPlaylistText =
+    typeof srcJson.masterPlaylistText === "string" ? srcJson.masterPlaylistText : "";
+  if (!masterPlaylistText || !masterPlaylistText.includes("#EXTM3U")) {
+    const directMaster = await safeFetch(
+      rawMasterUrl,
+      {
+        headers: {
+          "User-Agent": DEFAULT_USER_AGENT,
+          Referer: `${RAVOK_BASE_URL}/`,
+          Origin: RAVOK_BASE_URL,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      { maxRedirectHops: 0 }
+    );
+    if (!directMaster.res.ok) {
+      await directMaster.res.body?.cancel().catch(() => {});
+      throw new Error("Hindi stream unavailable");
+    }
+    masterPlaylistText = (await readBodyLimited(directMaster.res, 1024 * 1024)).toString("utf8");
+  }
+
+  if (!masterPlaylistText.includes("#EXTM3U")) {
+    throw new Error("Hindi stream unavailable");
+  }
+
+  const result = { masterUrl: rawMasterUrl, masterPlaylistText };
+  setBoundedCache(ravokMasterCache, String(ravokHash), result, 3 * 60_000);
+  return result;
+}
+
+/**
  * Resolve a sealed Hindi multi-audio HLS stream from Ravok and bind it to the user's vault session.
  */
 export async function resolveHindiStream({
@@ -828,25 +911,8 @@ export async function resolveHindiStream({
   }
 
   const videoPageUrl = `${RAVOK_BASE_URL}/video/${encodeURIComponent(ravokHash)}`;
-  const apiUrl = `${RAVOK_BASE_URL}/player/index.php?data=${encodeURIComponent(ravokHash)}&do=getVideo`;
-
-  const [apiFetch, videoPage] = await Promise.all([
-    fetchHindiTarget(
-      apiUrl,
-      {
-        method: "POST",
-        headers: {
-          "User-Agent": DEFAULT_USER_AGENT,
-          Referer: videoPageUrl,
-          Origin: RAVOK_BASE_URL,
-          "X-Requested-With": "XMLHttpRequest",
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: `hash=${encodeURIComponent(ravokHash)}&r=${encodeURIComponent(`${HINDI_BASE_URL}/`)}`,
-        signal: AbortSignal.timeout(12000),
-      },
-      { allowedHosts: ALLOWED_HINDI_PLAYER_HOSTS, maxRedirectHops: 0, preferHttp2: true }
-    ),
+  const [masterInfo, videoPage] = await Promise.all([
+    fetchRavokMasterPlaylist(ravokHash, 12000),
     fetchHindiHostText(
       videoPageUrl,
       ALLOWED_HINDI_PLAYER_HOSTS,
@@ -855,26 +921,20 @@ export async function resolveHindiStream({
     ).catch(() => ({ ok: false, text: "" })),
   ]);
 
-  if (!apiFetch.res.ok) {
-    await apiFetch.res.body?.cancel().catch(() => {});
-    throw new Error("Hindi stream unavailable");
-  }
-
-  const srcJson = JSON.parse((await readBodyLimited(apiFetch.res, MAX_HTML_BYTES)).toString("utf8"));
-  const rawMasterUrl = srcJson?.videoSource || srcJson?.securedLink;
-  if (!rawMasterUrl || !srcJson?.hls) {
-    throw new Error("Hindi stream unavailable");
-  }
-
-  await assertSafeHttpsTarget(rawMasterUrl);
-
+  const rawMasterUrl = masterInfo.masterUrl;
   const ravokRef = `${RAVOK_BASE_URL}/`;
   const bindOpts = { ep: epKey || String(watchSlug || ""), gid };
 
   const m3u8Id = vault.seal(
     sid,
     "m3u8",
-    { url: rawMasterUrl, ref: ravokRef, preferAudioLang: "hin" },
+    {
+      url: rawMasterUrl,
+      ref: ravokRef,
+      preferAudioLang: "hin",
+      provider: "ravok",
+      ravokHash,
+    },
     MANIFEST_TOKEN_TTL_MS,
     bindOpts
   );
@@ -889,6 +949,8 @@ export async function resolveHindiStream({
       masterUrl: rawMasterUrl,
       ref: ravokRef,
       preferAudioLang: "hin",
+      provider: "ravok",
+      ravokHash,
     },
     PLAY_GRANT_TTL_MS,
     bindOpts

@@ -927,6 +927,8 @@ app.post("/api/playback/renew", async (req, res) => {
         url: grant.masterUrl,
         ref: grant.ref,
         ...(grant.preferAudioLang ? { preferAudioLang: grant.preferAudioLang } : {}),
+        ...(grant.provider ? { provider: grant.provider } : {}),
+        ...(grant.ravokHash ? { ravokHash: grant.ravokHash } : {}),
       },
       MANIFEST_TOKEN_TTL_MS,
       bindOpts

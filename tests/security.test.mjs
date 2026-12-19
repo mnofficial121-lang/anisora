@@ -1581,4 +1581,42 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     ok: true,
     mode: "disabled-by-config",
   });
+
+  // 8. Atomic followRavokMaster blocks SSRF videoSource URLs cleanly without leaking internal targets
+  const prevTok8 = process.env.HINDI_RELAY_TOKEN;
+  const origFetch = globalThis.fetch;
+  try {
+    process.env.HINDI_RELAY_TOKEN = "test_edge_relay_token_value_12345";
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("ravok.buzz/player/index.php")) {
+        return new Response(
+          JSON.stringify({ hls: true, videoSource: "http://127.0.0.1:8080/pwn.m3u8" }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected upstream SSRF fetch: ${url}`);
+    };
+    const ssrfMasterRes = await edgeMod.default(
+      new Request("https://www.skyeverse.in/api/hindi-edge", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Relay-Auth": process.env.HINDI_RELAY_TOKEN,
+        },
+        body: JSON.stringify({
+          url: "https://ravok.buzz/player/index.php?data=abc12345&do=getVideo",
+          method: "POST",
+          body: "hash=abc12345",
+          followRavokMaster: true,
+        }),
+      })
+    );
+    assert.equal(ssrfMasterRes.status, 200);
+    const ssrfMasterJson = await ssrfMasterRes.json();
+    assert.equal(ssrfMasterJson.masterPlaylistText, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevTok8 === undefined) delete process.env.HINDI_RELAY_TOKEN;
+    else process.env.HINDI_RELAY_TOKEN = prevTok8;
+  }
 });

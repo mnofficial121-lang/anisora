@@ -185,6 +185,64 @@ export default async function handler(request) {
       });
     }
 
+    if (
+      payload?.followRavokMaster === true &&
+      upstream.ok &&
+      targetUrl.hostname.toLowerCase().endsWith("ravok.buzz") &&
+      targetUrl.pathname.startsWith("/player/index.php")
+    ) {
+      const rawJson = await upstream.text();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        return new Response(rawJson, {
+          status: upstream.status,
+          headers: { ...SECURITY_HEADERS, "content-type": "application/json" },
+        });
+      }
+      const masterUrl = parsed?.videoSource || parsed?.securedLink || "";
+      const validMaster = isAllowedEdgeRelayTarget(masterUrl, targetUrl.toString());
+      if (validMaster && parsed?.hls) {
+        const mHdrs = new Headers();
+        mHdrs.set("User-Agent", fwdHeaders.get("user-agent") || "Mozilla/5.0");
+        mHdrs.set("Referer", "https://ravok.buzz/");
+        mHdrs.set("Origin", "https://ravok.buzz");
+        let mRes = await fetch(validMaster.toString(), {
+          method: "GET",
+          headers: mHdrs,
+          redirect: "manual",
+        });
+        if (mRes.status >= 300 && mRes.status < 400) {
+          const mLoc = mRes.headers.get("location");
+          await mRes.body?.cancel().catch(() => {});
+          const nextMaster = mLoc
+            ? isAllowedEdgeRelayTarget(new URL(mLoc, validMaster).toString(), "https://ravok.buzz/")
+            : null;
+          if (nextMaster) {
+            mRes = await fetch(nextMaster.toString(), {
+              method: "GET",
+              headers: mHdrs,
+              redirect: "manual",
+            });
+          }
+        }
+        if (mRes.ok) {
+          const mText = await mRes.text();
+          if (mText.length <= 1048576 && mText.includes("#EXTM3U")) {
+            parsed.masterUrl = validMaster.toString();
+            parsed.masterPlaylistText = mText;
+          }
+        } else {
+          await mRes.body?.cancel().catch(() => {});
+        }
+      }
+      return Response.json(parsed, {
+        status: upstream.status,
+        headers: SECURITY_HEADERS,
+      });
+    }
+
     const outHeaders = new Headers(SECURITY_HEADERS);
     const ct = upstream.headers.get("content-type");
     if (ct) outHeaders.set("content-type", ct);

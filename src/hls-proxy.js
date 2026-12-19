@@ -3,7 +3,9 @@ import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
 import { signCdnUrl } from "./crypto.js";
 import {
   ALLOWED_HINDI_PLAYER_HOSTS,
+  fetchRavokMasterPlaylist,
   fetchViaHindiRelay,
+  getCachedRavokMaster,
   getHindiRelayConfig,
 } from "./hindi.js";
 import { recordSecurityEvent } from "./monitor.js";
@@ -373,16 +375,33 @@ export function registerVaultMediaRoutes(app) {
       }
       await assertSafeHttpsTarget(entry.url);
 
-      const upstreamRes = await fetchCdnResponse(entry.url, entry.ref, 15000);
-      if (!upstreamRes.ok) {
-        await upstreamRes.body?.cancel().catch(() => {});
-        return res.status(502).send("Stream error");
+      let basePlaylistUrl = entry.url;
+      let text = "";
+      if (entry.provider === "ravok" && entry.ravokHash) {
+        const cached = getCachedRavokMaster(entry.ravokHash);
+        if (cached?.masterPlaylistText) {
+          basePlaylistUrl = cached.masterUrl || entry.url;
+          text = cached.masterPlaylistText;
+        } else {
+          const fresh = await fetchRavokMasterPlaylist(entry.ravokHash, 15000);
+          basePlaylistUrl = fresh.masterUrl;
+          text = fresh.masterPlaylistText;
+        }
+        if (basePlaylistUrl !== entry.url) {
+          await assertSafeHttpsTarget(basePlaylistUrl);
+        }
+      } else {
+        const upstreamRes = await fetchCdnResponse(entry.url, entry.ref, 15000);
+        if (!upstreamRes.ok) {
+          await upstreamRes.body?.cancel().catch(() => {});
+          return res.status(502).send("Stream error");
+        }
+        text = (await readBodyLimited(upstreamRes, MAX_PLAYLIST_BYTES)).toString("utf8");
       }
 
-      const text = (await readBodyLimited(upstreamRes, MAX_PLAYLIST_BYTES)).toString("utf8");
       const rewritten = rewritePlaylistOpaque(
         text,
-        entry.url,
+        basePlaylistUrl,
         entry.ref,
         req.session.id,
         {
