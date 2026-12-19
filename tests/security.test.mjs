@@ -66,11 +66,15 @@ const {
   clearSecurityEventsForTest,
   getRecentSecurityEvents,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/monitor.js`);
+const { CONCURRENT_STREAM_LIMIT } = await import(
+  `file:///${ROOT.replace(/\\/g, "/")}/src/config.js`
+);
 const {
   acquireDistributedDownloadLock,
   flushBandwidthToRedis,
   getRedisModeStatus,
   registerConcurrentStream,
+  releaseConcurrentStream,
   releaseDistributedDownloadLock,
   resetRedisStateForTest,
   setRedisTransportForTest,
@@ -181,6 +185,21 @@ function createSharedMockRedis() {
         const z = zsets.get(cmd[1]);
         return z && isAlive(z) ? z.members.size : 0;
       }
+      if (op === "ZRANGE") {
+        const [, key, startStr, stopStr, flag] = cmd;
+        const z = zsets.get(key);
+        if (!z || !isAlive(z)) return [];
+        const sorted = [...z.members.entries()].sort((a, b) => a[1] - b[1]);
+        const start = Number(startStr) || 0;
+        const stop = Number(stopStr) < 0 ? sorted.length + Number(stopStr) : Number(stopStr);
+        const sliced = sorted.slice(start, stop + 1);
+        if (String(flag || "").toUpperCase() === "WITHSCORES") {
+          const out = [];
+          for (const [m, sc] of sliced) out.push(m, String(sc));
+          return out;
+        }
+        return sliced.map(([m]) => m);
+      }
       if (op === "DEL") {
         let rem = 0;
         for (const k of cmd.slice(1)) {
@@ -269,6 +288,8 @@ let mockRedis;
 test.before(async () => {
   srvA = http.createServer(app);
   srvB = http.createServer(app);
+  srvA.keepAliveTimeout = 65_000;
+  srvB.keepAliveTimeout = 65_000;
   await Promise.all([
     new Promise((r) => srvA.listen(0, "127.0.0.1", r)),
     new Promise((r) => srvB.listen(0, "127.0.0.1", r)),
@@ -525,14 +546,15 @@ test("Concurrent stream caps, catalog crawl blocking, zero per-segment Redis cal
   trackMediaBandwidthLocally("198.51.100.50", 512 * 1024);
   assert.equal(mockRedis.getStats().commandCount, 0, "Individual segments under batch threshold must use 0 Redis calls");
 
-  // Concurrency cap (default 2 streams per IP)
-  const s1 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s1", gid: "g1" });
-  const s2 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s1", gid: "g2" });
-  const s3 = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s2", gid: "g3" });
-  assert.equal(s1.allowed, true);
-  assert.equal(s2.allowed, true);
-  assert.equal(s3.allowed, false);
-  assert.equal(s3.reason, "CONCURRENCY");
+  // Concurrency cap (default 4 streams per IP)
+  for (let i = 1; i <= CONCURRENT_STREAM_LIMIT; i++) {
+    const s = await registerConcurrentStream({ ip: "203.0.113.88", sid: `s${i}`, gid: `g${i}` });
+    assert.equal(s.allowed, true);
+  }
+  const sOver = await registerConcurrentStream({ ip: "203.0.113.88", sid: "s-over", gid: "g-over" });
+  assert.equal(sOver.allowed, false);
+  assert.equal(sOver.reason, "CONCURRENCY");
+  assert.ok(sOver.retryAfter >= 5 && sOver.retryAfter <= 90);
 
   // Quota exhaustion resilience (mock Upstash 429 error) -> opens circuit & falls back to degraded local enforcement
   setRedisTransportForTest(() => ({ error: "ERR max daily request limit exceeded (429)" }));
@@ -963,18 +985,20 @@ test("Stage 3 hardening: fail-closed prod Redis/hosts, browse scrape block, isol
     });
     assert.equal(sw.allowed, true);
   }
-  const extraConcurrent = await registerConcurrentStream({
+  for (let k = 1; k < CONCURRENT_STREAM_LIMIT; k++) {
+    const extra = await registerConcurrentStream({
+      ip: "198.51.100.88",
+      sid: `sid-extra-${k}`,
+      gid: `gid-extra-${k}`,
+    });
+    assert.equal(extra.allowed, true);
+  }
+  const overConcurrent = await registerConcurrentStream({
     ip: "198.51.100.88",
-    sid: "sid-switch-2",
-    gid: "gid-extra-1",
+    sid: "sid-switch-over",
+    gid: "gid-extra-over",
   });
-  const thirdConcurrent = await registerConcurrentStream({
-    ip: "198.51.100.88",
-    sid: "sid-switch-3",
-    gid: "gid-extra-2",
-  });
-  assert.equal(extraConcurrent.allowed, true);
-  assert.equal(thirdConcurrent.allowed, false);
+  assert.equal(overConcurrent.allowed, false);
 
   // [M-1] Distributed download lock prevents parallel /d/ clones globally across lambdas
   assert.equal(await acquireDistributedDownloadLock("198.51.100.90", "lock-1"), true);
@@ -1618,5 +1642,171 @@ test("Production readiness: Vercel entrypoint exports app, /api/playback/renew t
     globalThis.fetch = origFetch;
     if (prevTok8 === undefined) delete process.env.HINDI_RELAY_TOKEN;
     else process.env.HINDI_RELAY_TOKEN = prevTok8;
+  }
+});
+
+test("Concurrency lifecycle: failed failovers roll back ghost slots, /api/playback/release frees own slot only, and dynamic Retry-After is reported", async () => {
+  const { upstream } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+  const origPage = upstream.fetchPage;
+  const origAjax = upstream.fetchAjax;
+
+  upstream.fetchPage = async () => ({
+    html: `
+      <div id="w-info" data-anime-id="777">
+        <div class="poster"><img src="https://cdn.example.test/poster.jpg" /></div>
+        <h1 class="title">Solo Leveling</h1>
+        <div class="meta icons"><span class="sub">1</span></div>
+        <div class="bmeta"><div class="meta"><div><span>Type:</span><span>TV</span></div></div></div>
+      </div>
+    `,
+    finalUrl: "https://catalog.example.test/watch/solo-leveling-release-test",
+  });
+  upstream.fetchAjax = async (ajaxPath) => {
+    const p = String(ajaxPath);
+    if (p.startsWith("/ajax/episode/list/")) {
+      return {
+        result: `<ul class="ep-range"><li><a data-id="ep77" data-num="1" data-sub="1" data-ids="tok77"><b>1</b></a></li></ul>`,
+      };
+    }
+    if (p.startsWith("/ajax/server/list")) {
+      return {
+        result: `<div class="servers"><div class="type" data-type="sub"><li data-link-id="bad-failover">BrokenSrv</li></div></div>`,
+      };
+    }
+    if (p.includes("get=bad-failover")) {
+      throw new Error("Upstream broken");
+    }
+    return { result: "" };
+  };
+
+  try {
+    // 1. Dynamic Retry-After respects remaining lease TTL rather than fixed 30s
+    for (let i = 1; i <= CONCURRENT_STREAM_LIMIT; i++) {
+      const ok = await registerConcurrentStream({
+        ip: "198.51.100.210",
+        sid: `dyn-${i}`,
+        gid: `dyn-g-${i}`,
+        ttlSec: 45,
+      });
+      assert.equal(ok.allowed, true);
+    }
+    const dynOver = await registerConcurrentStream({
+      ip: "198.51.100.210",
+      sid: "dyn-over",
+      gid: "dyn-g-over",
+      ttlSec: 45,
+    });
+    assert.equal(dynOver.allowed, false);
+    assert.equal(dynOver.reason, "CONCURRENCY");
+    assert.ok(
+      dynOver.retryAfter >= 35 && dynOver.retryAfter <= 45,
+      `Expected dynamic retryAfter near 45s, got ${dynOver.retryAfter}`
+    );
+
+    // 2. Multiple failing /api/playback/source (502) calls must roll back concurrency slots cleanly
+    const sessMain = await createVerifiedSession(BASE_A);
+    const sidMain = decodeSessionCookieSid(sessMain.cookie);
+    const titleRes = await fetch(`${BASE_A}/api/title/solo-leveling-release-test`, {
+      headers: authHeaders(sessMain),
+    });
+    assert.equal(titleRes.status, 200);
+    const titleJson = await titleRes.json();
+    const epToken = titleJson.episodes[0].token;
+
+    const optRes = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sessMain, json: true }),
+      body: JSON.stringify({ epToken }),
+    });
+    assert.equal(optRes.status, 200);
+    const optJson = await optRes.json();
+    const brokenTok = optJson.sub[0].token;
+
+    for (let i = 0; i < CONCURRENT_STREAM_LIMIT + 2; i++) {
+      const failRes = await fetch(`${BASE_A}/api/playback/source`, {
+        method: "POST",
+        headers: authHeaders({ ...sessMain, json: true }),
+        body: JSON.stringify({ sourceToken: brokenTok }),
+      });
+      assert.equal(failRes.status, 502);
+    }
+
+    // 3. After failed failovers, all CONCURRENT_STREAM_LIMIT slots remain free on 127.0.0.1
+    const firstGid = "rel-gid-1";
+    const ownerGrant = vault.seal(
+      sidMain,
+      "grant",
+      {
+        gid: firstGid,
+        ep: "ep-1",
+        masterUrl: "https://cdn.example.test/m.m3u8",
+        ref: "https://embed.example.test/",
+      },
+      120_000,
+      { ep: "ep-1", gid: firstGid }
+    );
+    for (let i = 0; i < CONCURRENT_STREAM_LIMIT; i++) {
+      const ok = await registerConcurrentStream({
+        ip: "127.0.0.1",
+        sid: i === 0 ? sidMain : `rel-sid-${i}`,
+        gid: i === 0 ? firstGid : `rel-gid-${i + 1}`,
+        ttlSec: 45,
+      });
+      assert.equal(ok.allowed, true, `Slot ${i + 1} should not be leaked by 502 failovers`);
+    }
+
+    // Next HTTP /api/playback/source hits concurrency cap cleanly with 429 + dynamic Retry-After
+    const extraSess = await createVerifiedSession(BASE_A);
+    const extraT = await fetch(`${BASE_A}/api/title/solo-leveling-release-test`, {
+      headers: authHeaders(extraSess),
+    }).then((r) => r.json());
+    const extraO = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...extraSess, json: true }),
+      body: JSON.stringify({ epToken: extraT.episodes[0].token }),
+    }).then((r) => r.json());
+    const blockedRes = await fetch(`${BASE_A}/api/playback/source`, {
+      method: "POST",
+      headers: authHeaders({ ...extraSess, json: true }),
+      body: JSON.stringify({ sourceToken: extraO.sub[0].token }),
+    });
+    assert.equal(blockedRes.status, 429);
+    const retryHdr = Number(blockedRes.headers.get("retry-after"));
+    assert.ok(retryHdr >= 35 && retryHdr <= 45, `Expected HTTP Retry-After 35..45, got ${retryHdr}`);
+    const blockedJson = await blockedRes.json();
+    assert.match(blockedJson.error || "", /Concurrent playback limit/i);
+
+    // 4. Cross-session /api/playback/release cannot free another user's slot
+    const spoofRel = await fetch(`${BASE_A}/api/playback/release`, {
+      method: "POST",
+      headers: authHeaders({ ...extraSess, json: true }),
+      body: JSON.stringify({ grantToken: ownerGrant }),
+    });
+    assert.equal(spoofRel.status, 204);
+    const stillFull = await registerConcurrentStream({
+      ip: "127.0.0.1",
+      sid: "still-full",
+      gid: "rel-still-full",
+      ttlSec: 45,
+    });
+    assert.equal(stillFull.allowed, false);
+
+    // 5. Own session /api/playback/release frees slot immediately
+    const ownerRel = await fetch(`${BASE_B}/api/playback/release`, {
+      method: "POST",
+      headers: authHeaders({ ...sessMain, json: true }),
+      body: JSON.stringify({ grantToken: ownerGrant }),
+    });
+    assert.equal(ownerRel.status, 200);
+    const unblocked = await registerConcurrentStream({
+      ip: "127.0.0.1",
+      sid: "unblocked-sid",
+      gid: "rel-unblocked",
+      ttlSec: 45,
+    });
+    assert.equal(unblocked.allowed, true);
+  } finally {
+    upstream.fetchPage = origPage;
+    upstream.fetchAjax = origAjax;
   }
 });

@@ -1,4 +1,4 @@
-import { apiPost, escHtml, formatTime, getPrefs, SAFE_IMG_PATH_RE, savePrefs } from "./api.js?v=20261217j";
+import { apiPost, escHtml, formatTime, getPrefs, SAFE_IMG_PATH_RE, savePrefs } from "./api.js?v=20261219k";
 
 const ICON_PLAY = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
 const ICON_PAUSE = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>`;
@@ -748,7 +748,7 @@ export class AnimePlayer {
       this.keepAliveTimer = setInterval(() => {
         if (this.destroyed || !this.grantToken || this.video.paused) return;
         apiPost("/api/playback/renew", { grantToken: this.grantToken }).catch(() => {});
-      }, 55_000);
+      }, 40_000);
     }
 
     for (const tr of [...this.video.querySelectorAll("track")]) tr.remove();

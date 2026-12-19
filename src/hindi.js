@@ -10,7 +10,7 @@ import {
 } from "./config.js";
 import { b64url } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
-import { registerConcurrentStream } from "./redis.js";
+import { registerConcurrentStream, releaseConcurrentStream } from "./redis.js";
 import { MANIFEST_TOKEN_TTL_MS, PLAY_GRANT_TTL_MS, SEGMENT_TOKEN_TTL_MS, vault } from "./security.js";
 import { PlaybackLimitError } from "./stream.js";
 
@@ -899,18 +899,19 @@ export async function resolveHindiStream({
     sid,
     gid,
     replaceGid,
-    ttlSec: 180,
+    ttlSec: 90,
   });
   if (!streamLimit.allowed) {
     throw new PlaybackLimitError(
       streamLimit.reason === "QUOTA"
         ? "Daily streaming quota reached"
         : "Concurrent playback limit reached",
-      streamLimit.retryAfter || 30
+      streamLimit.retryAfter || 15
     );
   }
 
-  const videoPageUrl = `${RAVOK_BASE_URL}/video/${encodeURIComponent(ravokHash)}`;
+  try {
+    const videoPageUrl = `${RAVOK_BASE_URL}/video/${encodeURIComponent(ravokHash)}`;
   const [masterInfo, videoPage] = await Promise.all([
     fetchRavokMasterPlaylist(ravokHash, 12000),
     fetchHindiHostText(
@@ -958,18 +959,22 @@ export async function resolveHindiStream({
 
   const skip = videoPage.ok ? extractPackerSkipIntervals(videoPage.text) : {};
 
-  return {
-    streamUrl: `/m/${m3u8Id}.m3u8`,
-    downloadUrl: null, // Demuxed multi-audio HLS stream
-    grantToken,
-    tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
-    manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
-    preferAudioLang: "hin",
-    tracks: [],
-    thumbsUrl: null,
-    skip: {
-      intro: skip.intro || null,
-      outro: skip.outro || null,
-    },
-  };
+    return {
+      streamUrl: `/m/${m3u8Id}.m3u8`,
+      downloadUrl: null, // Demuxed multi-audio HLS stream
+      grantToken,
+      tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
+      manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
+      preferAudioLang: "hin",
+      tracks: [],
+      thumbsUrl: null,
+      skip: {
+        intro: skip.intro || null,
+        outro: skip.outro || null,
+      },
+    };
+  } catch (err) {
+    await releaseConcurrentStream({ ip: clientIp, gid }).catch(() => {});
+    throw err;
+  }
 }

@@ -525,11 +525,16 @@ export async function registerConcurrentStream({
   sid,
   gid,
   replaceGid = "",
-  ttlSec = 180,
+  ttlSec = 90,
 }) {
   const ipHash = anonymizeIp(ip);
   const now = Date.now();
   const expMs = now + ttlSec * 1000;
+
+  const computeRetryAfter = (earliestExpMs) => {
+    if (!Number.isFinite(earliestExpMs) || earliestExpMs <= now) return 15;
+    return Math.max(5, Math.min(ttlSec, Math.ceil((earliestExpMs - now) / 1000)));
+  };
 
   const degraded = () => {
     const scopeKey = `ip:${ipHash}`;
@@ -545,8 +550,14 @@ export async function registerConcurrentStream({
       m.delete(replaceGid);
     }
     if (!m.has(gid) && m.size >= CONCURRENT_STREAM_LIMIT) {
+      const earliestExp = m.size ? Math.min(...m.values()) : 0;
       recordSecurityEvent("concurrent_stream_limit", { ip, sid });
-      return { allowed: false, retryAfter: 30, mode: "degraded-local" };
+      return {
+        allowed: false,
+        reason: "CONCURRENCY",
+        retryAfter: computeRetryAfter(earliestExp),
+        mode: "degraded-local",
+      };
     }
     m.set(gid, expMs);
     return { allowed: true, mode: "degraded-local" };
@@ -566,23 +577,49 @@ export async function registerConcurrentStream({
       ["EXPIRE", streamKey, String(ttlSec + 60)],
     ]);
     if (res[0]?.result) {
+      await execRedisCommand(["ZREM", streamKey, gid]).catch(() => {});
       return { allowed: false, reason: "BANNED", retryAfter: TEMP_BLOCK_SECONDS, mode: "redis" };
     }
     const usedBytes = Number(res[1]?.result || 0);
     if (usedBytes >= BANDWIDTH_QUOTA_BYTES) {
+      await execRedisCommand(["ZREM", streamKey, gid]).catch(() => {});
       recordSecurityEvent("bandwidth_quota_exceeded", { ip, sid, usedBytes });
       return { allowed: false, reason: "QUOTA", retryAfter: 3600, mode: "redis" };
     }
     const activeCount = Number(res[5]?.result || 0);
     if (activeCount > CONCURRENT_STREAM_LIMIT) {
-      await execRedisCommand(["ZREM", streamKey, gid]).catch(() => {});
+      const cleanRes = await execRedisPipeline([
+        ["ZREM", streamKey, gid],
+        ["ZRANGE", streamKey, "0", "0", "WITHSCORES"],
+      ]).catch(() => null);
+      const oldestRaw = cleanRes?.[1]?.result;
+      const oldestScore =
+        Array.isArray(oldestRaw) && oldestRaw.length >= 2 ? Number(oldestRaw[1]) : 0;
       recordSecurityEvent("concurrent_stream_limit", { ip, sid, activeCount });
-      return { allowed: false, reason: "CONCURRENCY", retryAfter: 30, mode: "redis" };
+      return {
+        allowed: false,
+        reason: "CONCURRENCY",
+        retryAfter: computeRetryAfter(oldestScore),
+        mode: "redis",
+      };
     }
     return { allowed: true, mode: "redis" };
   } catch (err) {
     return handleStorageFailure(err, degraded);
   }
+}
+
+export async function releaseConcurrentStream({ ip, gid }) {
+  if (!gid) return;
+  const ipHash = anonymizeIp(ip);
+  const scopeKey = `ip:${ipHash}`;
+  const m = localStreamGrants.get(scopeKey);
+  if (m) {
+    m.delete(gid);
+    if (m.size === 0) localStreamGrants.delete(scopeKey);
+  }
+  if (!isRedisConfigured() || Date.now() < circuitOpenUntil) return;
+  await execRedisCommand(["ZREM", `anisora:streams:ip:${ipHash}`, gid]).catch(() => {});
 }
 
 /**

@@ -20,11 +20,12 @@ import {
   SAFE_IMG_PATH_RE,
   savePrefs,
   toggleWatchlist,
+  releasePlaybackGrant,
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js?v=20261217j";
-import { AnimePlayer } from "./player.js?v=20261217j";
+} from "./api.js?v=20261219k";
+import { AnimePlayer } from "./player.js?v=20261219k";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");
@@ -60,6 +61,7 @@ function ensureAppMeta() {
 }
 let activePlayer = null;
 const TAB_GRANT_KEY = "anisora_tab_grant_v1";
+const RETIRED_GRANT_KEY = "anisora_retired_grant_v1";
 function readTabGrant() {
   try {
     return sessionStorage.getItem(TAB_GRANT_KEY) || null;
@@ -72,6 +74,24 @@ function saveTabGrant(tok) {
     if (tok) sessionStorage.setItem(TAB_GRANT_KEY, tok);
     else sessionStorage.removeItem(TAB_GRANT_KEY);
   } catch {}
+}
+function saveRetiredGrant(tok) {
+  if (!tok) return;
+  try {
+    localStorage.setItem(RETIRED_GRANT_KEY, JSON.stringify({ tok, ts: Date.now() }));
+  } catch {}
+}
+function popRetiredGrant() {
+  try {
+    const raw = localStorage.getItem(RETIRED_GRANT_KEY);
+    if (!raw) return null;
+    localStorage.removeItem(RETIRED_GRANT_KEY);
+    const parsed = JSON.parse(raw);
+    if (parsed?.tok && Number.isFinite(parsed.ts) && Date.now() - parsed.ts < 120_000) {
+      return parsed.tok;
+    }
+  } catch {}
+  return null;
 }
 let lastStreamGrantToken = readTabGrant();
 let heroTimer = null;
@@ -231,11 +251,23 @@ function cleanupView() {
     if (activePlayer.grantToken) {
       lastStreamGrantToken = activePlayer.grantToken;
       saveTabGrant(lastStreamGrantToken);
+      saveRetiredGrant(lastStreamGrantToken);
+      releasePlaybackGrant(lastStreamGrantToken);
     }
     activePlayer.destroy();
     activePlayer = null;
   }
   watchState = null;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    const tok = activePlayer?.grantToken || lastStreamGrantToken;
+    if (!tok) return;
+    saveTabGrant(tok);
+    saveRetiredGrant(tok);
+    releasePlaybackGrant(tok);
+  });
 }
 
 function renderCard(item) {
@@ -1344,11 +1376,15 @@ async function renderWatch(slug, epParam, signal) {
           "/api/playback/source",
           {
             sourceToken,
-            prevGrantToken: activePlayer?.grantToken || lastStreamGrantToken || undefined,
+            prevGrantToken:
+              activePlayer?.grantToken || lastStreamGrantToken || popRetiredGrant() || undefined,
           },
           signal
         );
-        if (!watchState || signal.aborted) return;
+        if (!watchState || signal.aborted) {
+          if (stream?.grantToken) releasePlaybackGrant(stream.grantToken);
+          return;
+        }
         lastStreamGrantToken = stream.grantToken || lastStreamGrantToken;
         saveTabGrant(lastStreamGrantToken);
         const ep = watchState.currentEp;

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { ALLOWED_EMBED_HOSTS, DEFAULT_USER_AGENT } from "./config.js";
 import { b64url, decryptMegaplayEnc } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
-import { registerConcurrentStream } from "./redis.js";
+import { registerConcurrentStream, releaseConcurrentStream } from "./redis.js";
 import {
   DL_TOKEN_TTL_MS,
   MANIFEST_TOKEN_TTL_MS,
@@ -56,18 +56,19 @@ export async function resolveSealedStream({
     sid,
     gid,
     replaceGid,
-    ttlSec: 180,
+    ttlSec: 90,
   });
   if (!streamLimit.allowed) {
     throw new PlaybackLimitError(
       streamLimit.reason === "QUOTA"
         ? "Daily streaming quota reached"
         : "Concurrent playback limit reached",
-      streamLimit.retryAfter || 30
+      streamLimit.retryAfter || 15
     );
   }
 
-  const refererPath = watchSlug ? `/watch/${watchSlug}` : "/home";
+  try {
+    const refererPath = watchSlug ? `/watch/${watchSlug}` : "/home";
   const serverRes = await upstream.fetchAjax(
     `/ajax/server?get=${encodeURIComponent(linkId)}`,
     refererPath
@@ -231,14 +232,18 @@ export async function resolveSealedStream({
   const intro = normalizeInterval(ajaxSkip.intro) || normalizeInterval(srcJson.intro);
   const outro = normalizeInterval(ajaxSkip.outro) || normalizeInterval(srcJson.outro);
 
-  return {
-    streamUrl: `/m/${m3u8Id}.m3u8`,
-    downloadUrl: `/d/${dlId}`,
-    grantToken,
-    tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
-    manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
-    tracks,
-    thumbsUrl,
-    skip: { intro, outro },
-  };
+    return {
+      streamUrl: `/m/${m3u8Id}.m3u8`,
+      downloadUrl: `/d/${dlId}`,
+      grantToken,
+      tokenTtlMs: SEGMENT_TOKEN_TTL_MS,
+      manifestTtlMs: MANIFEST_TOKEN_TTL_MS,
+      tracks,
+      thumbsUrl,
+      skip: { intro, outro },
+    };
+  } catch (err) {
+    await releaseConcurrentStream({ ip: clientIp, gid }).catch(() => {});
+    throw err;
+  }
 }

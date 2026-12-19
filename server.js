@@ -25,6 +25,7 @@ import {
   isIpSoftBlockedInInstance,
   recordAbuseFailure,
   registerConcurrentStream,
+  releaseConcurrentStream,
 } from "./src/redis.js";
 import {
   DL_TOKEN_TTL_MS,
@@ -259,6 +260,7 @@ app.use("/api/title/:slug", requireTitleAuth);
 app.use("/api/playback/options", requirePlaybackOptionsAuth);
 app.use("/api/playback/source", requirePlaybackSourceAuth);
 app.use("/api/playback/renew", requirePlaybackRenewAuth);
+app.use("/api/playback/release", requirePlaybackRenewAuth);
 
 app.get("/api/meta", (_req, res) => {
   res.json({
@@ -778,6 +780,11 @@ app.post("/api/playback/options", async (req, res) => {
 });
 
 app.post("/api/playback/source", async (req, res) => {
+  let clientAborted = false;
+  const onAbortClose = () => {
+    if (!res.writableFinished) clientAborted = true;
+  };
+  res.on("close", onAbortClose);
   try {
     const sourceToken = typeof req.body?.sourceToken === "string" ? req.body.sourceToken : "";
     const meta = vault.openWithMeta(sourceToken, req.session.id, ["srv"]);
@@ -790,7 +797,7 @@ app.post("/api/playback/source", async (req, res) => {
     const prevGrantToken =
       typeof req.body?.prevGrantToken === "string" ? req.body.prevGrantToken : "";
     const prevGrantMeta = prevGrantToken
-      ? vault.openWithMeta(prevGrantToken, req.session.id, ["grant"])
+      ? vault.openWithMeta(prevGrantToken, req.session.id, ["grant"], { allowExpired: true })
       : null;
 
     const sealed =
@@ -814,13 +821,24 @@ app.post("/api/playback/source", async (req, res) => {
             titleLabel: srvData.titleLabel,
           });
 
+    if (clientAborted || req.destroyed || res.destroyed) {
+      const gid = vault.openWithMeta(sealed.grantToken, req.session.id, ["grant"])?.data?.gid;
+      if (gid) {
+        await releaseConcurrentStream({ ip: req.clientIp, gid }).catch(() => {});
+      }
+      if (!res.headersSent) res.status(499).end();
+      return;
+    }
+
     res.json(sealed);
   } catch (err) {
     if (err instanceof PlaybackLimitError) {
-      res.setHeader("Retry-After", String(err.retryAfter || 30));
+      res.setHeader("Retry-After", String(err.retryAfter || 15));
       return res.status(429).json({ error: err.message });
     }
     res.status(502).json({ error: "Stream unavailable" });
+  } finally {
+    res.off("close", onAbortClose);
   }
 });
 
@@ -864,11 +882,11 @@ app.post("/api/playback/renew", async (req, res) => {
         ip: req.clientIp,
         sid: req.session.id,
         gid: grant.gid,
-        ttlSec: 180,
+        ttlSec: 90,
       });
       if (!streamLimit.allowed) {
         streamRenewMemo.delete(grant.gid);
-        res.setHeader("Retry-After", String(streamLimit.retryAfter || 30));
+        res.setHeader("Retry-After", String(streamLimit.retryAfter || 15));
         return res.status(429).json({ error: "Concurrent playback limit reached" });
       }
 
@@ -945,6 +963,20 @@ app.post("/api/playback/renew", async (req, res) => {
   }
 });
 
+app.post("/api/playback/release", async (req, res) => {
+  const grantToken = typeof req.body?.grantToken === "string" ? req.body.grantToken : "";
+  const grantMeta = grantToken
+    ? vault.openWithMeta(grantToken, req.session.id, ["grant"], { allowExpired: true })
+    : null;
+  const gid = grantMeta?.data?.gid;
+  if (!gid) {
+    return res.status(204).end();
+  }
+  streamRenewMemo.delete(gid);
+  await releaseConcurrentStream({ ip: req.clientIp, gid }).catch(() => {});
+  return res.json({ released: true });
+});
+
 registerVaultMediaRoutes(app);
 
 app.all("/api/meta", methodNotAllowed("GET, HEAD"));
@@ -959,6 +991,7 @@ app.all("/api/title/:slug", methodNotAllowed("GET, HEAD"));
 app.all("/api/playback/options", methodNotAllowed("POST"));
 app.all("/api/playback/source", methodNotAllowed("POST"));
 app.all("/api/playback/renew", methodNotAllowed("POST"));
+app.all("/api/playback/release", methodNotAllowed("POST"));
 
 app.use("/api/", requireCatalogAuth, (_req, res) => {
   res.status(404).json({ error: "Not found" });

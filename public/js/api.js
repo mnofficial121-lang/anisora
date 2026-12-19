@@ -322,10 +322,12 @@ async function signedFetch(method, url, bodyStr = "", signal = undefined, retrie
 
   if (res.status === 429) {
     const retryAfter = res.headers.get("retry-after");
+    const baseMsg =
+      data?.error && data.error !== "Too many requests"
+        ? data.error
+        : "Too many requests";
     const err = new Error(
-      retryAfter
-        ? `Too many requests. Please wait ${retryAfter}s.`
-        : data.error || "Too many requests"
+      retryAfter ? `${baseMsg}. Please wait ${retryAfter}s.` : baseMsg
     );
     err.status = 429;
     err.isRateLimit = true;
@@ -526,4 +528,25 @@ export function escHtml(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+export function releasePlaybackGrant(grantToken) {
+  if (!grantToken || typeof fetch !== "function") return;
+  const cached = sessionState || loadSessionCache();
+  if (!cached?.csrfToken) return;
+  try {
+    fetch("/api/playback/release", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Session-Csrf": cached.csrfToken,
+        "X-Req-Ts": String(Date.now()),
+        "X-Req-Id": randomReqId(),
+      },
+      body: JSON.stringify({ grantToken }),
+    }).catch(() => {});
+  } catch {}
 }

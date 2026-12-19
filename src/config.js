@@ -212,7 +212,7 @@ function positiveInt(envVal, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-export const CONCURRENT_STREAM_LIMIT = positiveInt(process.env.CONCURRENT_STREAM_LIMIT, 2);
+export const CONCURRENT_STREAM_LIMIT = positiveInt(process.env.CONCURRENT_STREAM_LIMIT, 4);
 export const BANDWIDTH_QUOTA_BYTES = positiveInt(process.env.BANDWIDTH_QUOTA_MB, 4096) * 1024 * 1024;
 export const SCRAPE_TITLES_LIMIT = positiveInt(process.env.SCRAPE_TITLES_LIMIT, 25);
 export const SCRAPE_PAGES_LIMIT = positiveInt(process.env.SCRAPE_PAGES_LIMIT, 60);
