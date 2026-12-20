@@ -24,8 +24,8 @@ import {
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js?v=20261219k";
-import { AnimePlayer } from "./player.js?v=20261219k";
+} from "./api.js?v=20261220a";
+import { AnimePlayer } from "./player.js?v=20261220a";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");
@@ -40,7 +40,38 @@ const brandFaceA = document.getElementById("brand-face-a");
 const brandFaceB = document.getElementById("brand-face-b");
 const brandFaceLabel = document.getElementById("brand-face-label");
 
-let appMeta = { genres: [], filters: {} };
+const META_CACHE_KEY = "anisora_meta_v1";
+const DEFAULT_MOOD_GENRES = [
+  { name: "Action", slug: "action" },
+  { name: "Adventure", slug: "adventure" },
+  { name: "Comedy", slug: "comedy" },
+  { name: "Drama", slug: "drama" },
+  { name: "Fantasy", slug: "fantasy" },
+  { name: "Horror", slug: "horror" },
+  { name: "Isekai", slug: "isekai" },
+  { name: "Romance", slug: "romance" },
+  { name: "Sci-Fi", slug: "sci-fi" },
+  { name: "Shounen", slug: "shounen" },
+  { name: "Slice of Life", slug: "slice-of-life" },
+  { name: "Supernatural", slug: "supernatural" },
+];
+function loadMetaCache() {
+  try {
+    const raw = localStorage.getItem(META_CACHE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (p?.exp > Date.now() && p.data?.genres?.length && p.data?.filters?.sorts?.length) {
+      return p.data;
+    }
+  } catch {}
+  return null;
+}
+function saveMetaCache(m) {
+  try {
+    localStorage.setItem(META_CACHE_KEY, JSON.stringify({ data: m, exp: Date.now() + 24 * 60 * 60 * 1000 }));
+  } catch {}
+}
+let appMeta = loadMetaCache() || { genres: DEFAULT_MOOD_GENRES, filters: {} };
 let appMetaPromise = null;
 
 function ensureAppMeta() {
@@ -50,7 +81,10 @@ function ensureAppMeta() {
   if (appMetaPromise) return appMetaPromise;
   appMetaPromise = apiGet("/api/meta")
     .then((m) => {
-      if (m && typeof m === "object") appMeta = m;
+      if (m && typeof m === "object") {
+        appMeta = m;
+        saveMetaCache(m);
+      }
       return appMeta;
     })
     .catch(() => appMeta)
@@ -277,7 +311,7 @@ function renderCard(item) {
   return `
     <a class="anime-card" href="${href}" data-link>
       <div class="card-poster">
-        <img src="${escHtml(item.poster || FALLBACK_POSTER)}" alt="${escHtml(item.title)}" loading="lazy" />
+        <img src="${escHtml(item.poster || FALLBACK_POSTER)}" alt="${escHtml(item.title)}" loading="lazy" decoding="async" />
         <div class="card-hover-play">
           <span class="play-orb">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><polygon points="7 5 19 12 7 19 7 5"></polygon></svg>
@@ -312,12 +346,36 @@ function renderHomeSkeleton() {
   `;
 }
 
+let homeViewCache = null;
+
+function readSessionEpoch() {
+  try {
+    return JSON.parse(localStorage.getItem("anisora_sess_v2") || "null")?.maxExpiresAt || 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function renderHome(signal) {
   document.title = "AniSora — Cinema Streaming";
-  appEl.innerHTML = renderHomeSkeleton();
+  const now = Date.now();
+  const sessEpoch = readSessionEpoch();
+  const hasFreshCache =
+    homeViewCache &&
+    sessEpoch > 0 &&
+    homeViewCache.sessEpoch === sessEpoch &&
+    now - homeViewCache.ts < 60_000;
+  if (!hasFreshCache) {
+    appEl.innerHTML = renderHomeSkeleton();
+  }
 
   try {
-    const data = await apiGet("/api/catalog/home", signal);
+    const data = hasFreshCache
+      ? homeViewCache.data
+      : await apiGet("/api/catalog/home", signal);
+    if (!hasFreshCache && data?.spotlight) {
+      homeViewCache = { data, ts: Date.now(), sessEpoch: readSessionEpoch() };
+    }
     if (signal.aborted) return;
     const history = getHistory();
 
@@ -460,8 +518,20 @@ async function renderHome(signal) {
       </div>
     `;
 
-    await ensureAppMeta();
     const moodGenres = (appMeta.genres || []).slice(0, 12);
+    if (!appMeta.filters?.sorts?.length) {
+      ensureAppMeta().then((m) => {
+        const strip = document.querySelector(".genre-strip");
+        if (strip && m?.genres?.length) {
+          strip.innerHTML =
+            m.genres
+              .slice(0, 28)
+              .map((g) => `<a href="/browse?mode=genre&slug=${escHtml(g.slug)}" class="genre-chip" data-link>${escHtml(g.name)}</a>`)
+              .join("") +
+            `<a href="/browse" class="genre-chip active" data-link>All Genres &rarr;</a>`;
+        }
+      });
+    }
 
     appEl.innerHTML = `
       ${slides.length ? `<section class="hero" id="hero-carousel">${buildHeroHtml(0)}</section>` : ""}
@@ -1793,17 +1863,18 @@ window.addEventListener("popstate", route);
   try {
     hadSeenIntro = Boolean(sessionStorage.getItem("anisora_intro_seen"));
   } catch {}
-  const minIntroPromise = hadSeenIntro ? Promise.resolve() : new Promise((r) => setTimeout(r, 1250));
+  const minIntroPromise = hadSeenIntro ? Promise.resolve() : new Promise((r) => setTimeout(r, 450));
   setSplashProgress(35);
   updateWatchlistBadge();
   startHeaderFaceReel();
   try {
     await initSession();
-    setSplashProgress(80);
-    ensureAppMeta();
+    setSplashProgress(85);
   } catch {
     // Route attempts recovery
   }
-  await Promise.all([route(), minIntroPromise]);
+  const routeTask = route();
+  await minIntroPromise;
   dismissSplash();
+  await routeTask;
 })();

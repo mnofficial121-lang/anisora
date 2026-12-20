@@ -37,6 +37,7 @@ export class UpstreamClient {
   constructor(baseUrl = PRIMARY_SITE) {
     this.baseUrl = baseUrl ? new URL(baseUrl).origin : "";
     this.jars = new Map();
+    this.cooldowns = new Map();
     this.failoverPool = this.baseUrl
       ? [
           this.baseUrl,
@@ -52,6 +53,33 @@ export class UpstreamClient {
         }
       }).filter(Boolean)
     );
+  }
+
+  getOrderedOrigins() {
+    const now = Date.now();
+    const all = [
+      this.baseUrl,
+      ...this.failoverPool.filter((o) => o && o !== this.baseUrl),
+    ].filter(Boolean);
+    const healthy = [];
+    const cooled = [];
+    for (const o of all) {
+      const until = this.cooldowns.get(o) || 0;
+      if (until > now) cooled.push(o);
+      else healthy.push(o);
+    }
+    return [...healthy, ...cooled];
+  }
+
+  markOriginFailed(origin, ms = 60_000) {
+    if (!origin) return;
+    this.cooldowns.set(origin, Date.now() + ms);
+  }
+
+  markOriginHealthy(origin) {
+    if (!origin) return;
+    this.cooldowns.delete(origin);
+    this.baseUrl = origin;
   }
 
   getJar(origin = this.baseUrl) {
@@ -76,7 +104,7 @@ export class UpstreamClient {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               "Accept-Language": "en-US,en;q=0.9",
             },
-            signal: AbortSignal.timeout(10000),
+            signal: AbortSignal.timeout(4500),
           },
           { allowedHosts: this.allowedCatalogHosts, maxRedirectHops: 0 }
         );
@@ -107,7 +135,7 @@ export class UpstreamClient {
       target,
       {
         headers,
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(5000),
       },
       {
         allowedHosts: this.allowedCatalogHosts,
@@ -126,17 +154,13 @@ export class UpstreamClient {
   }
 
   async fetchPage(path) {
-    const candidates = [
-      this.baseUrl,
-      ...this.failoverPool.filter((o) => o !== this.baseUrl),
-    ];
-    for (const origin of candidates) {
+    for (const origin of this.getOrderedOrigins()) {
       try {
         const result = await this.fetchPageOnce(path, origin);
-        this.baseUrl = origin;
+        this.markOriginHealthy(origin);
         return result;
       } catch {
-        // Silent failover
+        this.markOriginFailed(origin);
       }
     }
     throw new Error("Catalog unavailable");
@@ -165,7 +189,7 @@ export class UpstreamClient {
         target,
         {
           headers,
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(5000),
         },
         { allowedHosts: this.allowedCatalogHosts, maxRedirectHops: 0 }
       );
@@ -196,17 +220,13 @@ export class UpstreamClient {
   }
 
   async fetchAjax(path, refererPath = "/home") {
-    const candidates = [
-      this.baseUrl,
-      ...this.failoverPool.filter((o) => o !== this.baseUrl),
-    ];
-    for (const origin of candidates) {
+    for (const origin of this.getOrderedOrigins()) {
       try {
         const result = await this.fetchAjaxOnce(path, refererPath, origin);
-        this.baseUrl = origin;
+        this.markOriginHealthy(origin);
         return result;
       } catch {
-        // Silent failover
+        this.markOriginFailed(origin);
       }
     }
     throw new Error("Service unavailable");

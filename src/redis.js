@@ -774,3 +774,41 @@ export function getRedisModeStatus() {
   if (Date.now() < circuitOpenUntil) return "degraded-circuit-open";
   return "connected";
 }
+
+export async function getSharedCatalogCache(cacheKey) {
+  if (!cacheKey || !isRedisConfigured() || Date.now() < circuitOpenUntil) {
+    return null;
+  }
+  try {
+    const raw = await execRedisCommand(["GET", `anisora:cat:${cacheKey}`]);
+    if (!raw || typeof raw !== "string") return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.data) return null;
+    const now = Date.now();
+    if (Number.isFinite(parsed.staleAt) && now > parsed.staleAt) return null;
+    return {
+      data: parsed.data,
+      stale: !Number.isFinite(parsed.freshAt) || now > parsed.freshAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function setSharedCatalogCache(cacheKey, data, ttlSec = 180, staleSec = 900) {
+  if (!cacheKey || data === null || data === undefined) return;
+  if (!isRedisConfigured() || Date.now() < circuitOpenUntil) return;
+  const now = Date.now();
+  const payload = JSON.stringify({
+    freshAt: now + ttlSec * 1000,
+    staleAt: now + Math.max(ttlSec, staleSec) * 1000,
+    data,
+  });
+  await execRedisCommand([
+    "SET",
+    `anisora:cat:${cacheKey}`,
+    payload,
+    "EX",
+    String(Math.max(ttlSec, staleSec)),
+  ]).catch(() => {});
+}

@@ -22,10 +22,12 @@ import {
 import { recordSecurityEvent } from "./src/monitor.js";
 import {
   flushBandwidthToRedis,
+  getSharedCatalogCache,
   isIpSoftBlockedInInstance,
   recordAbuseFailure,
   registerConcurrentStream,
   releaseConcurrentStream,
+  setSharedCatalogCache,
 } from "./src/redis.js";
 import {
   DL_TOKEN_TTL_MS,
@@ -96,7 +98,7 @@ function setCache(key, data, ttlMs = 180_000, staleMs = 600_000) {
   const now = Date.now();
   cache.set(key, { data, exp: now + ttlMs, hardExp: now + Math.max(ttlMs, staleMs) });
 }
-async function getOrRefreshCache(key, ttlMs, staleMs, loader) {
+async function getOrRefreshCache(key, ttlMs, staleMs, loader, { redisShared = false } = {}) {
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && hit.exp > now) return hit.data;
@@ -104,7 +106,12 @@ async function getOrRefreshCache(key, ttlMs, staleMs, loader) {
     if (!inflightCache.has(key)) {
       const p = loader()
         .then((val) => {
-          if (val !== null && val !== undefined) setCache(key, val, ttlMs, staleMs);
+          if (val !== null && val !== undefined) {
+            setCache(key, val, ttlMs, staleMs);
+            if (redisShared) {
+              setSharedCatalogCache(key, val, Math.round(ttlMs / 1000), Math.round(staleMs / 1000));
+            }
+          }
           return val;
         })
         .catch(() => null)
@@ -114,12 +121,35 @@ async function getOrRefreshCache(key, ttlMs, staleMs, loader) {
     return hit.data;
   }
   if (inflightCache.has(key)) return inflightCache.get(key);
-  const p = loader()
-    .then((val) => {
-      if (val !== null && val !== undefined) setCache(key, val, ttlMs, staleMs);
-      return val;
-    })
-    .finally(() => inflightCache.delete(key));
+  const p = (async () => {
+    if (redisShared) {
+      const shared = await getSharedCatalogCache(key);
+      if (shared?.data) {
+        if (!shared.stale) {
+          setCache(key, shared.data, ttlMs, staleMs);
+          return shared.data;
+        }
+        setCache(key, shared.data, 15_000, staleMs);
+        loader()
+          .then((fresh) => {
+            if (fresh !== null && fresh !== undefined) {
+              setCache(key, fresh, ttlMs, staleMs);
+              setSharedCatalogCache(key, fresh, Math.round(ttlMs / 1000), Math.round(staleMs / 1000));
+            }
+          })
+          .catch(() => {});
+        return shared.data;
+      }
+    }
+    const val = await loader();
+    if (val !== null && val !== undefined) {
+      setCache(key, val, ttlMs, staleMs);
+      if (redisShared) {
+        setSharedCatalogCache(key, val, Math.round(ttlMs / 1000), Math.round(staleMs / 1000));
+      }
+    }
+    return val;
+  })().finally(() => inflightCache.delete(key));
   inflightCache.set(key, p);
   return p;
 }
@@ -263,6 +293,7 @@ app.use("/api/playback/renew", requirePlaybackRenewAuth);
 app.use("/api/playback/release", requirePlaybackRenewAuth);
 
 app.get("/api/meta", (_req, res) => {
+  res.setHeader("Cache-Control", "private, max-age=3600");
   res.json({
     genres: GENRES,
     filters: FILTER_OPTIONS,
@@ -271,29 +302,41 @@ app.get("/api/meta", (_req, res) => {
 
 app.get("/api/catalog/home", async (req, res) => {
   try {
-    const raw = await getOrRefreshCache("home", 180_000, 600_000, async () => {
-      const [homePage, trendingRes, updatedRes] = await Promise.all([
-        upstream.fetchPage("/home"),
-        upstream.fetchAjax("/ajax/home/widget/trending?page=1"),
-        upstream.fetchAjax("/ajax/home/widget/updated-all?page=1"),
-      ]);
-      const { spotlight, topAnime, topTables } = parseHomePage(homePage.html);
-      let completed = topTables.completed || [];
-      if (completed.length < 6) {
-        const completedPage = await upstream.fetchPage("/status/finished-airing?page=1").catch(() => ({ html: "" }));
-        const extra = parseAnimeGrid(completedPage.html).items;
-        if (extra.length) completed = extra;
-      }
-      return {
-        spotlight,
-        topAnime,
-        trending: parseAnimeGrid(trendingRes?.result || "").items,
-        updatedAll: parseAnimeGrid(updatedRes?.result || "").items,
-        newRelease: topTables.newRelease,
-        newAdded: topTables.newAdded,
-        completed,
-      };
-    });
+    const raw = await getOrRefreshCache(
+      "home",
+      180_000,
+      600_000,
+      async () => {
+        // Warm once with /home so the cookie jar is populated on the fastest healthy mirror
+        // before parallel AJAX fetches run (eliminates duplicate ensureWarm /home fetches).
+        const homePage = await upstream.fetchPage("/home");
+        const { spotlight, topAnime, topTables } = parseHomePage(homePage.html);
+        let completed = topTables.completed || [];
+
+        const [trendingRes, updatedRes, completedPage] = await Promise.all([
+          upstream.fetchAjax("/ajax/home/widget/trending?page=1"),
+          upstream.fetchAjax("/ajax/home/widget/updated-all?page=1"),
+          completed.length < 6
+            ? upstream.fetchPage("/status/finished-airing?page=1").catch(() => ({ html: "" }))
+            : Promise.resolve(null),
+        ]);
+
+        if (completedPage?.html) {
+          const extra = parseAnimeGrid(completedPage.html).items;
+          if (extra.length) completed = extra;
+        }
+        return {
+          spotlight,
+          topAnime,
+          trending: parseAnimeGrid(trendingRes?.result || "").items,
+          updatedAll: parseAnimeGrid(updatedRes?.result || "").items,
+          newRelease: topTables.newRelease,
+          newAdded: topTables.newAdded,
+          completed,
+        };
+      },
+      { redisShared: true }
+    );
 
     const sid = req.session.id;
     res.json({
@@ -565,34 +608,40 @@ app.get("/api/title/:slug", async (req, res) => {
     const slug = sanitizeSlug(req.params.slug);
     if (!slug) return res.status(400).json({ error: "Invalid title" });
 
-    const raw = await getOrRefreshCache(`title:${slug}`, 240_000, 900_000, async () => {
-      const { html } = await upstream.fetchPage(`/watch/${slug}`);
-      const detail = parseWatchDetail(html);
-      if (!detail.animeId) return null;
+    const raw = await getOrRefreshCache(
+      `title:${slug}`,
+      240_000,
+      900_000,
+      async () => {
+        const { html } = await upstream.fetchPage(`/watch/${slug}`);
+        const detail = parseWatchDetail(html);
+        if (!detail.animeId) return null;
 
-      const vrf = computeVrf(detail.animeId);
-      const refererPath = `/watch/${slug}`;
+        const vrf = computeVrf(detail.animeId);
+        const refererPath = `/watch/${slug}`;
 
-      const [epRes, seasonsRes, orderRes] = await Promise.all([
-        upstream.fetchAjax(
-          `/ajax/episode/list/${encodeURIComponent(detail.animeId)}?vrf=${encodeURIComponent(vrf)}&style=`,
-          refererPath
-        ),
-        upstream
-          .fetchAjax(`/api/seasons/${encodeURIComponent(detail.animeId)}`, refererPath)
-          .catch(() => null),
-        upstream
-          .fetchAjax(`/api/watch-order/${encodeURIComponent(detail.animeId)}`, refererPath)
-          .catch(() => null),
-      ]);
+        const [epRes, seasonsRes, orderRes] = await Promise.all([
+          upstream.fetchAjax(
+            `/ajax/episode/list/${encodeURIComponent(detail.animeId)}?vrf=${encodeURIComponent(vrf)}&style=`,
+            refererPath
+          ),
+          upstream
+            .fetchAjax(`/api/seasons/${encodeURIComponent(detail.animeId)}`, refererPath)
+            .catch(() => null),
+          upstream
+            .fetchAjax(`/api/watch-order/${encodeURIComponent(detail.animeId)}`, refererPath)
+            .catch(() => null),
+        ]);
 
-      return {
-        detail,
-        episodes: parseEpisodes(epRes?.result || ""),
-        seasons: parseSeasons(seasonsRes?.result),
-        related: parseRelated(orderRes?.result),
-      };
-    });
+        return {
+          detail,
+          episodes: parseEpisodes(epRes?.result || ""),
+          seasons: parseSeasons(seasonsRes?.result),
+          related: parseRelated(orderRes?.result),
+        };
+      },
+      { redisShared: true }
+    );
     if (!raw || !raw.detail?.animeId) {
       return res.status(404).json({ error: "Title not found" });
     }

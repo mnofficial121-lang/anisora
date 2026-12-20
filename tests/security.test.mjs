@@ -73,11 +73,13 @@ const {
   acquireDistributedDownloadLock,
   flushBandwidthToRedis,
   getRedisModeStatus,
+  getSharedCatalogCache,
   registerConcurrentStream,
   releaseConcurrentStream,
   releaseDistributedDownloadLock,
   resetRedisStateForTest,
   setRedisTransportForTest,
+  setSharedCatalogCache,
   trackMediaBandwidthLocally,
 } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/redis.js`);
 const { setTurnstileVerifierForTest } = await import(
@@ -1809,4 +1811,33 @@ test("Concurrency lifecycle: failed failovers roll back ghost slots, /api/playba
     upstream.fetchPage = origPage;
     upstream.fetchAjax = origAjax;
   }
+});
+
+test("Performance hardening: shared catalog Redis cache SWR and upstream mirror cooldowns prevent multi-second cold stalls", async () => {
+  const { UpstreamClient } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+
+  // 1. Shared Redis catalog cache returns fresh then stale cleanly
+  await setSharedCatalogCache("perf-home-test", { spotlight: [{ title: "Naruto" }] }, 60, 120);
+  const hit = await getSharedCatalogCache("perf-home-test");
+  assert.ok(hit && hit.data?.spotlight?.[0]?.title === "Naruto");
+  assert.equal(hit.stale, false);
+
+  // Degraded circuit skips Redis cleanly without throwing
+  setRedisTransportForTest(() => ({ error: "ERR max daily request limit exceeded" }));
+  await getSharedCatalogCache("perf-home-test");
+  assert.equal(await getSharedCatalogCache("perf-home-test"), null);
+
+  // 2. UpstreamClient puts failed origins on cooldown so healthy mirrors move ahead immediately
+  const uc = new UpstreamClient("https://mirror-a.example.test");
+  uc.failoverPool = [
+    "https://mirror-a.example.test",
+    "https://mirror-b.example.test",
+    "https://mirror-c.example.test",
+  ];
+  uc.markOriginFailed("https://mirror-a.example.test", 60_000);
+  const ordered = uc.getOrderedOrigins();
+  assert.equal(ordered[0], "https://mirror-b.example.test");
+  assert.equal(ordered[ordered.length - 1], "https://mirror-a.example.test");
+  uc.markOriginHealthy("https://mirror-a.example.test");
+  assert.equal(uc.getOrderedOrigins()[0], "https://mirror-a.example.test");
 });
