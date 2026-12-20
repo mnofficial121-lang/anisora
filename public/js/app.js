@@ -24,8 +24,8 @@ import {
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js?v=20261220a";
-import { AnimePlayer } from "./player.js?v=20261220a";
+} from "./api.js?v=20261220b";
+import { AnimePlayer } from "./player.js?v=20261220b";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");
@@ -1867,11 +1867,18 @@ window.addEventListener("popstate", route);
   setSplashProgress(35);
   updateWatchlistBadge();
   startHeaderFaceReel();
+  let sessionErr = null;
   try {
     await initSession();
     setSplashProgress(85);
-  } catch {
-    // Route attempts recovery
+  } catch (err) {
+    sessionErr = err;
+  }
+  if (sessionErr && (sessionErr.status === 429 || sessionErr.isRateLimit)) {
+    dismissSplash();
+    appEl.innerHTML = `<div class="empty-box"><h3>Please wait a moment</h3><p>${escHtml(sessionErr.message)}</p><button type="button" class="btn btn-primary btn-sm" id="btn-retry-boot">Retry</button></div>`;
+    document.getElementById("btn-retry-boot")?.addEventListener("click", () => location.reload());
+    return;
   }
   const routeTask = route();
   await minIntroPromise;

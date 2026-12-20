@@ -554,7 +554,15 @@ export function requireMediaAuth(
 
     const session = getAuthenticatedSession(req);
     if (!session) {
-      await recordAbuseFailure(ip, "media_unauth");
+      const reqUrl = String(req.originalUrl || req.path || "");
+      const isPassiveMedia =
+        reqUrl.startsWith("/img/") ||
+        reqUrl.startsWith("/sg/") ||
+        reqUrl.startsWith("/m/") ||
+        reqUrl.startsWith("/v/");
+      if (!isPassiveMedia) {
+        await recordAbuseFailure(ip, "media_unauth");
+      }
       return res.status(403).send("Session invalid");
     }
     if (requiredScope && !session.scopes.includes(requiredScope)) {

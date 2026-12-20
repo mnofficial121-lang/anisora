@@ -2,6 +2,7 @@
 const SESSION_META_KEY = "anisora_sess_v2";
 let sessionState = loadSessionCache();
 let sessionPromise = null;
+let sessionCooldownUntil = 0;
 let turnstileScriptPromise = null;
 
 function readSessionStore(raw) {
@@ -189,6 +190,16 @@ async function withCrossTabSessionLock(fn) {
   return fn();
 }
 
+function makeSessionRateLimitError(retryAfterRaw) {
+  const retryAfter = Number(retryAfterRaw) || 30;
+  sessionCooldownUntil = Date.now() + Math.min(Math.max(retryAfter, 1), 60) * 1000;
+  const err = new Error(`Too many requests. Please wait ${retryAfter}s.`);
+  err.status = 429;
+  err.retryAfter = retryAfter;
+  err.isRateLimit = true;
+  return err;
+}
+
 export async function initSession(force = false, failedCsrf = null) {
   const latest = loadSessionCache();
   if (latest) sessionState = latest;
@@ -199,10 +210,26 @@ export async function initSession(force = false, failedCsrf = null) {
   if (failedCsrf && sessionState && sessionState.csrfToken !== failedCsrf && Date.now() < sessionState.expiresAt - 30_000) {
     return sessionState;
   }
+  if (Date.now() < sessionCooldownUntil) {
+    const waitSec = Math.max(1, Math.ceil((sessionCooldownUntil - Date.now()) / 1000));
+    const err = new Error(`Too many requests. Please wait ${waitSec}s.`);
+    err.status = 429;
+    err.retryAfter = waitSec;
+    err.isRateLimit = true;
+    throw err;
+  }
   if (sessionPromise) {
     const existing = await sessionPromise.catch(() => null);
     if (existing && (!force || (failedCsrf && existing.csrfToken !== failedCsrf))) {
       return existing;
+    }
+    if (!existing && Date.now() < sessionCooldownUntil) {
+      const waitSec = Math.max(1, Math.ceil((sessionCooldownUntil - Date.now()) / 1000));
+      const err = new Error(`Too many requests. Please wait ${waitSec}s.`);
+      err.status = 429;
+      err.retryAfter = waitSec;
+      err.isRateLimit = true;
+      throw err;
     }
   }
 
@@ -215,6 +242,14 @@ export async function initSession(force = false, failedCsrf = null) {
     }
     if (failedCsrf && sessionState && sessionState.csrfToken !== failedCsrf && Date.now() < sessionState.expiresAt - 30_000) {
       return sessionState;
+    }
+    if (Date.now() < sessionCooldownUntil) {
+      const waitSec = Math.max(1, Math.ceil((sessionCooldownUntil - Date.now()) / 1000));
+      const err = new Error(`Too many requests. Please wait ${waitSec}s.`);
+      err.status = 429;
+      err.retryAfter = waitSec;
+      err.isRateLimit = true;
+      throw err;
     }
 
     // Try silent short-lived session renewal if we already hold a verified session under max ceiling
@@ -241,7 +276,12 @@ export async function initSession(force = false, failedCsrf = null) {
           saveSessionCache(await renewRes.json());
           return sessionState;
         }
-      } catch {}
+        if (renewRes.status === 429) {
+          throw makeSessionRateLimitError(renewRes.headers.get("retry-after"));
+        }
+      } catch (err) {
+        if (err?.status === 429 || err?.isRateLimit) throw err;
+      }
       saveSessionCache(null);
     }
 
@@ -256,8 +296,12 @@ export async function initSession(force = false, failedCsrf = null) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       saveSessionCache(null);
+      if (res.status === 429) {
+        throw makeSessionRateLimitError(res.headers.get("retry-after"));
+      }
       throw new Error(data.error || "Verification unavailable");
     }
+    sessionCooldownUntil = 0;
     saveSessionCache(data);
     return sessionState;
   });

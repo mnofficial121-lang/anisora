@@ -1841,3 +1841,31 @@ test("Performance hardening: shared catalog Redis cache SWR and upstream mirror 
   uc.markOriginHealthy("https://mirror-a.example.test");
   assert.equal(uc.getOrderedOrigins()[0], "https://mirror-a.example.test");
 });
+
+test("Passive expired-session /img/ and /sg/ bursts return 403 without triggering a 10-minute IP ban on /api/session", async () => {
+  // Simulate a returning browser whose 15m cookie expired firing 20 poster /img/ + /sg/ + /m/ requests
+  for (let i = 0; i < 18; i++) {
+    const imgRes = await fetch(`${BASE_A}/img/expired_token_${i}`, {
+      headers: { "User-Agent": UA },
+    });
+    assert.equal(imgRes.status, 403);
+  }
+  for (let i = 0; i < 4; i++) {
+    const segRes = await fetch(`${BASE_A}/sg/expired_seg_${i}`, {
+      headers: { "User-Agent": UA },
+    });
+    assert.equal(segRes.status, 403);
+  }
+  // Legitimate session initialization must still succeed with 200 (never self-banned)
+  const freshSess = await createVerifiedSession(BASE_A);
+  assert.equal(freshSess.res.status, 200);
+  // Meanwhile repeated unauthenticated /d/ download floods still trigger abuse protection
+  for (let i = 0; i < 16; i++) {
+    const dlRes = await fetch(`${BASE_A}/d/bad_dl_${i}`, {
+      headers: { "User-Agent": UA },
+    });
+    assert.ok(dlRes.status === 403 || dlRes.status === 429);
+  }
+  const bannedAfterDl = await createVerifiedSession(BASE_A);
+  assert.equal(bannedAfterDl.res.status, 429);
+});
