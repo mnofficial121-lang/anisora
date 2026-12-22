@@ -1,4 +1,4 @@
-import { apiPost, escHtml, formatTime, getPrefs, SAFE_IMG_PATH_RE, savePrefs } from "./api.js?v=20261220b";
+import { apiPost, escHtml, formatTime, getPrefs, SAFE_IMG_PATH_RE, savePrefs } from "./api.js?v=20261222a";
 
 const ICON_PLAY = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
 const ICON_PAUSE = `<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>`;
@@ -829,7 +829,8 @@ export class AnimePlayer {
       const hls = new window.Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 35,
+        maxBufferLength: 20,
+        backBufferLength: 30,
         fLoader: RenewingLoader,
         pLoader: RenewingLoader,
         xhrSetup: (xhr) => {

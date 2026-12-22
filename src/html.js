@@ -18,10 +18,10 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <link rel="preload" as="image" href="/assets/cinema-stage.webp" type="image/webp" fetchpriority="high" />
   <link rel="preconnect" href="https://challenges.cloudflare.com" crossorigin />
   <link rel="dns-prefetch" href="https://challenges.cloudflare.com" />
-  <link rel="stylesheet" href="/styles.css?v=20261220b" />
-  <link rel="modulepreload" href="/js/app.js?v=20261220b" />
-  <link rel="modulepreload" href="/js/api.js?v=20261220b" />
-  <link rel="modulepreload" href="/js/player.js?v=20261220b" />
+  <link rel="stylesheet" href="/styles.css?v=20261222a" />
+  <link rel="modulepreload" href="/js/app.js?v=20261222a" />
+  <link rel="modulepreload" href="/js/api.js?v=20261222a" />
+  <link rel="modulepreload" href="/js/player.js?v=20261222a" />
 </head>
 <body data-ts-sitekey="__ANISORA_TS_SITEKEY__">
   <!-- Extreme Anime Cinema Opening Entrance -->
@@ -265,7 +265,7 @@ const INDEX_TEMPLATE = `<!DOCTYPE html>
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/vendor/hls.min.js" integrity="sha384-kqf4ZKI5AM+fvZuyj7nbPDG0LXdRgqKLKIynahoa2IKnJg+AriNxVQ8TouE6iYau" crossorigin="anonymous"></script>
-  <script type="module" src="/js/app.js?v=20261220b"></script>
+  <script type="module" src="/js/app.js?v=20261222a"></script>
 </body>
 </html>
 `;

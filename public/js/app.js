@@ -24,8 +24,8 @@ import {
   updateSavedPosters,
   updateWatchlistStatus,
   upsertHistory,
-} from "./api.js?v=20261220b";
-import { AnimePlayer } from "./player.js?v=20261220b";
+} from "./api.js?v=20261222a";
+import { AnimePlayer } from "./player.js?v=20261222a";
 
 const appEl = document.getElementById("app");
 const searchInput = document.getElementById("global-search");
@@ -1409,7 +1409,9 @@ async function renderWatch(slug, epParam, signal) {
 
       const diag = watchState.servers.hindiDiag || "";
       const diagText =
-        diag === "no_search_match" || diag === "no_ep_page" || diag === "no_hindi_track" || diag === "no_embed"
+        watchState.servers.hindiPending
+          ? "Checking Hindi..."
+          : diag === "no_search_match" || diag === "no_ep_page" || diag === "no_hindi_track" || diag === "no_embed"
           ? `Not available for this episode (${diag})`
           : diag
           ? `Unavailable (${diag})`
@@ -1425,6 +1427,7 @@ async function renderWatch(slug, epParam, signal) {
 
       wrap.querySelectorAll(".server-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
+          watchState.userOverrodeSource = true;
           watchState.activeLang = btn.dataset.lang;
           savePrefs({ preferLang: watchState.activeLang });
           watchState.failedTokens.clear();
@@ -1442,6 +1445,15 @@ async function renderWatch(slug, epParam, signal) {
       dlBtn?.classList.add("hidden");
 
       try {
+        const ep = watchState.currentEp;
+        const liveVideoTime =
+          watchState.loadedEpToken === ep?.token &&
+          activePlayer?.video &&
+          Number.isFinite(activePlayer.video.currentTime) &&
+          activePlayer.video.currentTime > 1
+            ? activePlayer.video.currentTime
+            : 0;
+
         const stream = await apiPost(
           "/api/playback/source",
           {
@@ -1457,8 +1469,8 @@ async function renderWatch(slug, epParam, signal) {
         }
         lastStreamGrantToken = stream.grantToken || lastStreamGrantToken;
         saveTabGrant(lastStreamGrantToken);
-        const ep = watchState.currentEp;
-        const resumeAt = getEpisodeProgress(slug, ep?.num);
+        const resumeAt = liveVideoTime > 1 ? liveVideoTime : getEpisodeProgress(slug, ep?.num);
+        watchState.loadedEpToken = ep?.token || null;
 
         if (dlBtn && stream.downloadUrl) {
           const dlIssuedAt = Date.now();
@@ -1528,6 +1540,7 @@ async function renderWatch(slug, epParam, signal) {
 
     async function selectEpisode(ep) {
       watchState.currentEp = ep;
+      watchState.userOverrodeSource = false;
       watchState.failedTokens.clear();
       history.replaceState(null, "", `/watch/${slug}/ep-${ep.num}`);
       const epBadge = document.getElementById("crumb-ep-badge");
@@ -1549,11 +1562,58 @@ async function renderWatch(slug, epParam, signal) {
       try {
         const servers = await apiPost(
           "/api/playback/options",
-          { epToken: ep.token },
+          { epToken: ep.token, fast: true },
           signal
         );
-        if (!watchState || signal.aborted) return;
+        if (!watchState || signal.aborted || watchState.currentEp?.token !== ep.token) return;
         watchState.servers = servers;
+        renderServerButtons();
+
+        const loadHindiAsync = () =>
+          apiPost("/api/playback/hindi", { epToken: ep.token }, signal)
+            .then((hinRes) => {
+              if (!watchState || signal.aborted || watchState.currentEp?.token !== ep.token) return;
+              watchState.servers.hindi = hinRes?.hindi || [];
+              watchState.servers.hindiDiag = hinRes?.hindiDiag || "no_search_match";
+              watchState.servers.hindiPending = false;
+              renderServerButtons();
+              if (!watchState.userOverrodeSource && watchState.activeLang === "hindi") {
+                const chosen =
+                  watchState.servers.hindi?.[0] ||
+                  watchState.servers.sub?.[0] ||
+                  watchState.servers.dub?.[0];
+                if (chosen) {
+                  if (!watchState.servers.hindi?.length) {
+                    watchState.activeLang = watchState.servers.sub?.length ? "sub" : "dub";
+                  }
+                  playSource(chosen.token);
+                }
+              }
+            })
+            .catch(() => {
+              if (!watchState || signal.aborted || watchState.currentEp?.token !== ep.token) return;
+              watchState.servers.hindi = [];
+              watchState.servers.hindiDiag = "upstream_error";
+              watchState.servers.hindiPending = false;
+              renderServerButtons();
+              if (!watchState.userOverrodeSource && watchState.activeLang === "hindi") {
+                const fallback = watchState.servers.sub?.[0] || watchState.servers.dub?.[0];
+                if (fallback) {
+                  watchState.activeLang = watchState.servers.sub?.length ? "sub" : "dub";
+                  playSource(fallback.token);
+                }
+              }
+            });
+
+        if (servers.hindiPending) {
+          loadHindiAsync();
+        }
+
+        if (servers.hindiPending && watchState.activeLang === "hindi" && !servers.hindi?.length) {
+          // Wait briefly for Hindi probe while keeping SUB/DUB buttons clickable immediately
+          return;
+        }
+
         const preferred =
           servers[watchState.activeLang]?.[0] ||
           servers.sub?.[0] ||
@@ -1561,8 +1621,6 @@ async function renderWatch(slug, epParam, signal) {
           servers.hindi?.[0];
         if (preferred) {
           await playSource(preferred.token);
-        } else {
-          renderServerButtons();
         }
       } catch (err) {
         if (err.name !== "AbortError") {

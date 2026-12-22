@@ -44,7 +44,11 @@ import {
   VTT_TOKEN_TTL_MS,
 } from "./src/security.js";
 import { PlaybackLimitError, resolveSealedStream } from "./src/stream.js";
-import { findHindiOptionForEpisode, resolveHindiStream } from "./src/hindi.js";
+import {
+  findHindiOptionForEpisode,
+  peekCachedHindiOption,
+  resolveHindiStream,
+} from "./src/hindi.js";
 import { upstream } from "./src/upstream.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -288,6 +292,7 @@ app.use(["/api/catalog/row", "/api/catalog/schedule"], requireBrowseCrawlAuth);
 app.use(["/api/catalog/search", "/api/catalog/browse"], requireSearchAuth);
 app.use("/api/title/:slug", requireTitleAuth);
 app.use("/api/playback/options", requirePlaybackOptionsAuth);
+app.use("/api/playback/hindi", requirePlaybackOptionsAuth);
 app.use("/api/playback/source", requirePlaybackSourceAuth);
 app.use("/api/playback/renew", requirePlaybackRenewAuth);
 app.use("/api/playback/release", requirePlaybackRenewAuth);
@@ -726,6 +731,62 @@ app.get("/api/title/:slug", async (req, res) => {
   }
 });
 
+function sealHindiOption(sid, epData, hindiOpt) {
+  if (!hindiOpt?.ravokHash) return [];
+  return [
+    {
+      label: "Hindi Multi-Audio",
+      token: vault.seal(
+        sid,
+        "srv",
+        {
+          provider: "ravok",
+          ravokHash: hindiOpt.ravokHash,
+          watchSlug: epData.slug,
+          epKey: epData.epKey || "",
+          titleLabel: epData.titleLabel,
+          preferAudioLang: "hin",
+        },
+        SRV_TOKEN_TTL_MS,
+        { ep: epData.epKey || "" }
+      ),
+    },
+  ];
+}
+
+async function resolveHindiOptionWithTimeout(epData, timeoutMs = 7500) {
+  const hindiAc = new AbortController();
+  let hindiTimer = null;
+  let hindiDiag = "unknown";
+  const hindiOpt = await Promise.race([
+    findHindiOptionForEpisode({
+      title: epData.animeTitle || "",
+      jpTitle: epData.jpTitle || "",
+      altNames: epData.altNames || "",
+      mediaType: epData.mediaType || "",
+      epNum: epData.epNum || "1",
+      slug: epData.slug || "",
+      signal: hindiAc.signal,
+      onDiag: (code) => {
+        if (code) hindiDiag = code;
+      },
+    }).catch(() => {
+      hindiDiag = "upstream_error";
+      return null;
+    }),
+    new Promise((resolve) => {
+      hindiTimer = setTimeout(() => {
+        hindiDiag = "timeout";
+        hindiAc.abort();
+        resolve(null);
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (hindiTimer) clearTimeout(hindiTimer);
+  });
+  return { hindiOpt, hindiDiag };
+}
+
 app.post("/api/playback/options", async (req, res) => {
   try {
     const epToken = typeof req.body?.epToken === "string" ? req.body.epToken : "";
@@ -735,41 +796,44 @@ app.post("/api/playback/options", async (req, res) => {
       return res.status(403).json({ error: "Session expired" });
     }
 
-    const hindiAc = new AbortController();
-    let hindiTimer = null;
-    let hindiDiag = "unknown";
-    const [json, hindiOpt] = await Promise.all([
-      upstream.fetchAjax(
-        `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
-        `/watch/${epData.slug}`
-      ),
-      Promise.race([
-        findHindiOptionForEpisode({
-          title: epData.animeTitle || "",
-          jpTitle: epData.jpTitle || "",
-          altNames: epData.altNames || "",
-          mediaType: epData.mediaType || "",
-          epNum: epData.epNum || "1",
-          slug: epData.slug || "",
-          signal: hindiAc.signal,
-          onDiag: (code) => {
-            if (code) hindiDiag = code;
-          },
-        }).catch(() => {
-          hindiDiag = "upstream_error";
-          return null;
-        }),
-        new Promise((resolve) => {
-          hindiTimer = setTimeout(() => {
-            hindiDiag = "timeout";
-            hindiAc.abort();
-            resolve(null);
-          }, 7500);
-        }),
-      ]).finally(() => {
-        if (hindiTimer) clearTimeout(hindiTimer);
-      }),
-    ]);
+    const fastMode = req.body?.fast === true;
+    const srvCacheKey = `srvlist:${epData.serverToken}`;
+    const loadServerList = () =>
+      getOrRefreshCache(srvCacheKey, 300_000, 900_000, () =>
+        upstream.fetchAjax(
+          `/ajax/server/list?servers=${encodeURIComponent(epData.serverToken)}`,
+          `/watch/${epData.slug}`
+        )
+      );
+
+    let json;
+    let hindiOpt = null;
+    let hindiDiag = "loading";
+    let hindiPending = false;
+
+    if (fastMode) {
+      const cachedHindi = peekCachedHindiOption({
+        slug: epData.slug || "",
+        epNum: epData.epNum || "1",
+        title: epData.animeTitle || "",
+      });
+      json = await loadServerList();
+      if (cachedHindi?.hit) {
+        hindiOpt = cachedHindi.match;
+        hindiDiag = cachedHindi.diag;
+      } else {
+        hindiPending = true;
+      }
+    } else {
+      const [srvJson, hinRes] = await Promise.all([
+        loadServerList(),
+        resolveHindiOptionWithTimeout(epData, 7500),
+      ]);
+      json = srvJson;
+      hindiOpt = hinRes.hindiOpt;
+      hindiDiag = hinRes.hindiDiag;
+    }
+
     const groups = parseServers(json?.result || "");
     const sid = req.session.id;
 
@@ -790,30 +854,9 @@ app.post("/api/playback/options", async (req, res) => {
         ),
       }));
 
-    const hindi = hindiOpt?.ravokHash
-      ? [
-          {
-            label: "Hindi Multi-Audio",
-            token: vault.seal(
-              sid,
-              "srv",
-              {
-                provider: "ravok",
-                ravokHash: hindiOpt.ravokHash,
-                watchSlug: epData.slug,
-                epKey: epData.epKey || "",
-                titleLabel: epData.titleLabel,
-                preferAudioLang: "hin",
-              },
-              SRV_TOKEN_TTL_MS,
-              { ep: epData.epKey || "" }
-            ),
-          },
-        ]
-      : [];
-
-    const finalDiag = hindi.length ? "ok" : hindiDiag || "no_search_match";
-    if (finalDiag !== "ok") {
+    const hindi = sealHindiOption(sid, epData, hindiOpt);
+    const finalDiag = hindiPending ? "loading" : hindi.length ? "ok" : hindiDiag || "no_search_match";
+    if (!hindiPending && finalDiag !== "ok") {
       console.warn(`[hindi] ${epData.slug} ep=${epData.epNum || ""} status=${finalDiag}`);
     }
     res.setHeader("X-Anisora-Hindi", finalDiag);
@@ -822,9 +865,31 @@ app.post("/api/playback/options", async (req, res) => {
       dub: sealGroup(groups.dub || []),
       hindi,
       hindiDiag: finalDiag,
+      hindiPending,
     });
   } catch {
     res.status(502).json({ error: "Unable to load sources" });
+  }
+});
+
+app.post("/api/playback/hindi", async (req, res) => {
+  try {
+    const epToken = typeof req.body?.epToken === "string" ? req.body.epToken : "";
+    const epData = vault.open(epToken, req.session.id, "ep");
+    if (!epData || !epData.serverToken) {
+      await recordAbuseFailure(req.clientIp, "invalid_ep_token", req.session.id);
+      return res.status(403).json({ error: "Session expired" });
+    }
+    const { hindiOpt, hindiDiag } = await resolveHindiOptionWithTimeout(epData, 7500);
+    const hindi = sealHindiOption(req.session.id, epData, hindiOpt);
+    const finalDiag = hindi.length ? "ok" : hindiDiag || "no_search_match";
+    if (finalDiag !== "ok") {
+      console.warn(`[hindi] ${epData.slug} ep=${epData.epNum || ""} status=${finalDiag}`);
+    }
+    res.setHeader("X-Anisora-Hindi", finalDiag);
+    res.json({ hindi, hindiDiag: finalDiag });
+  } catch {
+    res.status(502).json({ error: "Hindi lookup unavailable" });
   }
 });
 
@@ -1022,6 +1087,7 @@ app.all("/api/catalog/surprise", methodNotAllowed("GET, HEAD"));
 app.all("/api/catalog/schedule", methodNotAllowed("GET, HEAD"));
 app.all("/api/title/:slug", methodNotAllowed("GET, HEAD"));
 app.all("/api/playback/options", methodNotAllowed("POST"));
+app.all("/api/playback/hindi", methodNotAllowed("POST"));
 app.all("/api/playback/source", methodNotAllowed("POST"));
 app.all("/api/playback/renew", methodNotAllowed("POST"));
 app.all("/api/playback/release", methodNotAllowed("POST"));

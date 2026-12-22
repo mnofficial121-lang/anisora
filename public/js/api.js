@@ -119,12 +119,21 @@ async function acquireTurnstileToken() {
   const gate = document.getElementById("turnstile-gate");
   const host = document.getElementById("ts-widget-host");
   const retryBtn = document.getElementById("ts-retry-btn");
+  const splashStatus = document.querySelector(".splash-status");
+  if (splashStatus) splashStatus.textContent = "Verifying browser security...";
 
   return new Promise((resolve, reject) => {
     let widgetId = null;
     let settled = false;
+    const slowRevealTimer = setTimeout(() => {
+      if (!settled) {
+        gate?.classList.remove("hidden");
+        if (splashStatus) splashStatus.textContent = "Completing security check...";
+      }
+    }, 2500);
 
     const cleanup = () => {
+      clearTimeout(slowRevealTimer);
       gate?.classList.add("hidden");
       retryBtn?.classList.add("hidden");
       if (widgetId !== null) {

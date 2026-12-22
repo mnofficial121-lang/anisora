@@ -79,9 +79,19 @@ export async function verifyTurnstileToken({
     }
   }
 
-  // Atomic one-time token consumption prevents reusing a solved Turnstile token
+  // Run atomic one-time replay check and Turnstile siteverify in parallel to cut cross-region latency
   const tokenHash = crypto.createHash("sha256").update(cleanToken).digest("hex");
-  const once = await consumeTurnstileTokenOnce(tokenHash);
+  const [once, verifyOutcome] = await Promise.all([
+    consumeTurnstileTokenOnce(tokenHash),
+    callTurnstileSiteVerify({
+      secret: TURNSTILE_SECRET_KEY || "test-secret",
+      response: cleanToken,
+      remoteip: remoteIp || "",
+    })
+      .then((value) => ({ ok: true, value }))
+      .catch((err) => ({ ok: false, err })),
+  ]);
+
   if (once.unavailable) {
     return { ok: false, status: 503, reason: "Verification temporarily unavailable" };
   }
@@ -90,20 +100,14 @@ export async function verifyTurnstileToken({
     return { ok: false, status: 403, reason: "Verification token already used" };
   }
 
-  let data;
-  try {
-    data = await callTurnstileSiteVerify({
-      secret: TURNSTILE_SECRET_KEY || "test-secret",
-      response: cleanToken,
-      remoteip: remoteIp || "",
-    });
-  } catch (err) {
+  if (!verifyOutcome.ok) {
     recordSecurityEvent("turnstile_verify_error", {
       ip: remoteIp,
-      reason: err?.message || "verify_error",
+      reason: verifyOutcome.err?.message || "verify_error",
     });
     return { ok: false, status: 502, reason: "Verification failed" };
   }
+  const data = verifyOutcome.value;
 
   if (!data || data.success !== true) {
     recordSecurityEvent("turnstile_rejected", {

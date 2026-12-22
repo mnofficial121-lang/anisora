@@ -10,7 +10,12 @@ import {
 } from "./config.js";
 import { b64url } from "./crypto.js";
 import { assertSafeHttpsTarget, readBodyLimited, safeFetch } from "./net.js";
-import { registerConcurrentStream, releaseConcurrentStream } from "./redis.js";
+import {
+  getSharedCatalogCache,
+  registerConcurrentStream,
+  releaseConcurrentStream,
+  setSharedCatalogCache,
+} from "./redis.js";
 import { MANIFEST_TOKEN_TTL_MS, PLAY_GRANT_TTL_MS, SEGMENT_TOKEN_TTL_MS, vault } from "./security.js";
 import { PlaybackLimitError } from "./stream.js";
 
@@ -26,6 +31,7 @@ const searchCache = new Map(); // queryKey -> { exp, val }
 const seriesCache = new Map(); // seriesSlug -> { exp, val }
 const epMatchCache = new Map(); // cacheKey -> { exp, val: { match, diag } }
 const ravokMasterCache = new Map(); // ravokHash -> { exp, val: { masterUrl, masterPlaylistText } }
+const ravokSkipCache = new Map(); // ravokHash -> { exp, val: { intro, outro } }
 const inflightLookups = new Map();
 const hindiCookies = new Map(); // cookieName -> value for Cloudflare/session continuity
 
@@ -34,6 +40,17 @@ export function setHindiResolverForTest(fn) {
   if (process.env.NODE_ENV === "test") {
     hindiResolverForTest = typeof fn === "function" ? fn : null;
   }
+}
+
+export function peekCachedHindiOption({ slug = "", epNum = "1", title = "" } = {}) {
+  const cacheKey = `${slug}|${epNum}|${title}`;
+  const cached = getBoundedCache(epMatchCache, cacheKey);
+  if (!cached) return null;
+  return {
+    hit: true,
+    match: cached.val?.match ?? null,
+    diag: cached.val?.diag || (cached.val?.match ? "ok" : "no_search_match"),
+  };
 }
 
 function setBoundedCache(map, key, val, ttlMs) {
@@ -571,10 +588,18 @@ export async function findHindiOptionForEpisode({
   }
 
   const cacheKey = `${slug}|${epNum}|${title}`;
+  const redisCacheKey = `hin:${slug}:${epNum}`;
   const cached = getBoundedCache(epMatchCache, cacheKey);
   if (cached) {
     onDiag?.(cached.val?.diag || (cached.val?.match ? "ok" : "no_search_match"));
     return cached.val?.match ?? null;
+  }
+  const sharedHit = await getSharedCatalogCache(redisCacheKey);
+  if (sharedHit?.data && typeof sharedHit.data === "object") {
+    const val = sharedHit.data;
+    setBoundedCache(epMatchCache, cacheKey, val, val.match ? 10 * 60_000 : 3 * 60_000);
+    onDiag?.(val.diag || (val.match ? "ok" : "no_search_match"));
+    return val.match ?? null;
   }
   if (inflightLookups.has(cacheKey)) {
     const res = await inflightLookups.get(cacheKey);
@@ -613,7 +638,9 @@ export async function findHindiOptionForEpisode({
           );
           const hit = directChecks.find((d) => d.match);
           if (hit) {
-            setBoundedCache(epMatchCache, cacheKey, { match: hit.match, diag: "ok" }, 10 * 60_000);
+            const foundVal = { match: hit.match, diag: "ok" };
+            setBoundedCache(epMatchCache, cacheKey, foundVal, 10 * 60_000);
+            setSharedCatalogCache(redisCacheKey, foundVal, 600, 1800);
             return { match: hit.match, diag: "ok", transient: false };
           }
           if (directChecks.length > 0 && directChecks.every((d) => d.blocked)) {
@@ -642,12 +669,21 @@ export async function findHindiOptionForEpisode({
 
       let candidates = [];
       let lastSearchBlockDiag = directBlockDiag;
-      for (const q of searchQueries) {
-        if (signal?.aborted) return { match: null, diag: "timeout", transient: true };
-        const res = await searchAnimeSalt(q, signal);
+      const batch1 = await Promise.all(
+        searchQueries.slice(0, 2).map((q) => searchAnimeSalt(q, signal))
+      );
+      for (const res of batch1) {
         candidates.push(...res.items);
         if (res.blocked && !res.items.length) lastSearchBlockDiag = res.diag;
-        if (res.items.length > 0 && q === fullTitle && baseTitle === fullTitle) break;
+      }
+      if (!candidates.length && searchQueries.length > 2 && !signal?.aborted) {
+        const batch2 = await Promise.all(
+          searchQueries.slice(2, 4).map((q) => searchAnimeSalt(q, signal))
+        );
+        for (const res of batch2) {
+          candidates.push(...res.items);
+          if (res.blocked && !res.items.length) lastSearchBlockDiag = res.diag;
+        }
       }
 
       const unique = new Map();
@@ -668,7 +704,9 @@ export async function findHindiOptionForEpisode({
         if (lastSearchBlockDiag) {
           return { match: null, diag: lastSearchBlockDiag, transient: true };
         }
-        setBoundedCache(epMatchCache, cacheKey, { match: null, diag: "no_search_match" }, 3 * 60_000);
+        const missVal = { match: null, diag: "no_search_match" };
+        setBoundedCache(epMatchCache, cacheKey, missVal, 3 * 60_000);
+        setSharedCatalogCache(redisCacheKey, missVal, 180, 300);
         return { match: null, diag: "no_search_match", transient: false };
       }
 
@@ -730,12 +768,14 @@ export async function findHindiOptionForEpisode({
       }
 
       if (!epBlocked) {
+        const finalVal = { match: found, diag: epDiag };
         setBoundedCache(
           epMatchCache,
           cacheKey,
-          { match: found, diag: epDiag },
+          finalVal,
           found ? 10 * 60_000 : 3 * 60_000
         );
+        setSharedCatalogCache(redisCacheKey, finalVal, found ? 600 : 180, found ? 1800 : 300);
       }
       return { match: found, diag: epDiag, transient: epBlocked };
     } catch {
@@ -911,53 +951,71 @@ export async function resolveHindiStream({
   }
 
   try {
+    const cachedMaster = getCachedRavokMaster(ravokHash);
+    const cachedSkip = getBoundedCache(ravokSkipCache, String(ravokHash));
     const videoPageUrl = `${RAVOK_BASE_URL}/video/${encodeURIComponent(ravokHash)}`;
-  const [masterInfo, videoPage] = await Promise.all([
-    fetchRavokMasterPlaylist(ravokHash, 12000),
-    fetchHindiHostText(
-      videoPageUrl,
-      ALLOWED_HINDI_PLAYER_HOSTS,
-      { Referer: `${HINDI_BASE_URL}/` },
-      8000
-    ).catch(() => ({ ok: false, text: "" })),
-  ]);
 
-  const rawMasterUrl = masterInfo.masterUrl;
-  const ravokRef = `${RAVOK_BASE_URL}/`;
-  const bindOpts = { ep: epKey || String(watchSlug || ""), gid };
+    const masterPromise = cachedMaster
+      ? Promise.resolve(cachedMaster)
+      : fetchRavokMasterPlaylist(ravokHash, 10000);
 
-  const m3u8Id = vault.seal(
-    sid,
-    "m3u8",
-    {
-      url: rawMasterUrl,
-      ref: ravokRef,
-      preferAudioLang: "hin",
-      provider: "ravok",
-      ravokHash,
-    },
-    MANIFEST_TOKEN_TTL_MS,
-    bindOpts
-  );
+    const skipPromise = cachedSkip
+      ? Promise.resolve(cachedSkip.val)
+      : fetchHindiHostText(
+          videoPageUrl,
+          ALLOWED_HINDI_PLAYER_HOSTS,
+          { Referer: `${HINDI_BASE_URL}/` },
+          2000
+        )
+          .then((vp) => {
+            const parsed = vp.ok ? extractPackerSkipIntervals(vp.text) : {};
+            const val = { intro: parsed.intro || null, outro: parsed.outro || null };
+            if (vp.ok) setBoundedCache(ravokSkipCache, String(ravokHash), val, 10 * 60_000);
+            return val;
+          })
+          .catch(() => ({ intro: null, outro: null }));
 
-  const grantToken = vault.seal(
-    sid,
-    "grant",
-    {
-      gid,
-      ep: bindOpts.ep,
-      slug: watchSlug,
-      masterUrl: rawMasterUrl,
-      ref: ravokRef,
-      preferAudioLang: "hin",
-      provider: "ravok",
-      ravokHash,
-    },
-    PLAY_GRANT_TTL_MS,
-    bindOpts
-  );
+    const masterInfo = await masterPromise;
+    // Never delay playback waiting on optional skip timestamps; give at most 350ms grace
+    const skip = await Promise.race([
+      skipPromise,
+      new Promise((resolve) => setTimeout(() => resolve({ intro: null, outro: null }), 350)),
+    ]);
 
-  const skip = videoPage.ok ? extractPackerSkipIntervals(videoPage.text) : {};
+    const rawMasterUrl = masterInfo.masterUrl;
+    const ravokRef = `${RAVOK_BASE_URL}/`;
+    const bindOpts = { ep: epKey || String(watchSlug || ""), gid };
+
+    const m3u8Id = vault.seal(
+      sid,
+      "m3u8",
+      {
+        url: rawMasterUrl,
+        ref: ravokRef,
+        preferAudioLang: "hin",
+        provider: "ravok",
+        ravokHash,
+      },
+      MANIFEST_TOKEN_TTL_MS,
+      bindOpts
+    );
+
+    const grantToken = vault.seal(
+      sid,
+      "grant",
+      {
+        gid,
+        ep: bindOpts.ep,
+        slug: watchSlug,
+        masterUrl: rawMasterUrl,
+        ref: ravokRef,
+        preferAudioLang: "hin",
+        provider: "ravok",
+        ravokHash,
+      },
+      PLAY_GRANT_TTL_MS,
+      bindOpts
+    );
 
     return {
       streamUrl: `/m/${m3u8Id}.m3u8`,
@@ -969,8 +1027,8 @@ export async function resolveHindiStream({
       tracks: [],
       thumbsUrl: null,
       skip: {
-        intro: skip.intro || null,
-        outro: skip.outro || null,
+        intro: skip?.intro || null,
+        outro: skip?.outro || null,
       },
     };
   } catch (err) {

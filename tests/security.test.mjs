@@ -1869,3 +1869,88 @@ test("Passive expired-session /img/ and /sg/ bursts return 403 without triggerin
   const bannedAfterDl = await createVerifiedSession(BASE_A);
   assert.equal(bannedAfterDl.res.status, 429);
 });
+
+test("Fast /api/playback/options returns SUB/DUB immediately with hindiPending and /api/playback/hindi resolves cleanly", async () => {
+  const { upstream } = await import(`file:///${ROOT.replace(/\\/g, "/")}/src/upstream.js`);
+  const origPage = upstream.fetchPage;
+  const origAjax = upstream.fetchAjax;
+  upstream.fetchPage = async () => ({
+    html: `
+      <div id="w-info" data-anime-id="888">
+        <div class="poster"><img src="https://cdn.example.test/poster.jpg" /></div>
+        <h1 class="title">Bleach Fast Test</h1>
+        <div class="meta icons"><span class="sub">1</span></div>
+        <div class="bmeta"><div class="meta"><div><span>Type:</span><span>TV</span></div></div></div>
+      </div>
+    `,
+    finalUrl: "https://catalog.example.test/watch/bleach-fast-test",
+  });
+  let serverListCalls = 0;
+  upstream.fetchAjax = async (ajaxPath) => {
+    const p = String(ajaxPath);
+    if (p.startsWith("/ajax/episode/list/")) {
+      return {
+        result: `<ul class="ep-range"><li><a data-id="ep88" data-num="1" data-sub="1" data-ids="tok88"><b>1</b></a></li></ul>`,
+      };
+    }
+    if (p.startsWith("/ajax/server/list")) {
+      serverListCalls += 1;
+      return {
+        result: `<div class="servers"><div class="type" data-type="sub"><li data-link-id="fastsub1">MegaPlay</li></div><div class="type" data-type="dub"><li data-link-id="fastdub1">MegaPlay</li></div></div>`,
+      };
+    }
+    return { result: "" };
+  };
+  let hindiCalls = 0;
+  setHindiResolverForTest(async () => {
+    hindiCalls += 1;
+    return { provider: "ravok", ravokHash: "abcdef0123456789abcdef0123456789" };
+  });
+
+  try {
+    const sess = await createVerifiedSession(BASE_A);
+    const titleJson = await fetch(`${BASE_A}/api/title/bleach-fast-test`, {
+      headers: authHeaders(sess),
+    }).then((r) => r.json());
+    const epToken = titleJson.episodes[0].token;
+
+    // 1. fast=true returns SUB/DUB immediately without invoking Hindi lookup
+    const fastRes = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ epToken, fast: true }),
+    });
+    assert.equal(fastRes.status, 200);
+    const fastJson = await fastRes.json();
+    assert.equal(fastJson.sub.length, 1);
+    assert.equal(fastJson.dub.length, 1);
+    assert.equal(fastJson.hindi.length, 0);
+    assert.equal(fastJson.hindiPending, true);
+    assert.equal(hindiCalls, 0);
+
+    // 2. Second fast call hits server-list cache without extra upstream fetch
+    const fastRes2 = await fetch(`${BASE_A}/api/playback/options`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ epToken, fast: true }),
+    });
+    assert.equal(fastRes2.status, 200);
+    assert.equal(serverListCalls, 1);
+
+    // 3. Dedicated /api/playback/hindi resolves sealed Hindi token cleanly
+    const hinRes = await fetch(`${BASE_A}/api/playback/hindi`, {
+      method: "POST",
+      headers: authHeaders({ ...sess, json: true }),
+      body: JSON.stringify({ epToken }),
+    });
+    assert.equal(hinRes.status, 200);
+    const hinJson = await hinRes.json();
+    assert.equal(hinJson.hindi.length, 1);
+    assert.equal(hinJson.hindiDiag, "ok");
+    assert.equal(hindiCalls, 1);
+  } finally {
+    setHindiResolverForTest(null);
+    upstream.fetchPage = origPage;
+    upstream.fetchAjax = origAjax;
+  }
+});
